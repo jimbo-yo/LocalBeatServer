@@ -166,6 +166,13 @@ can't be played, PDFs): served too, converted to Opus on demand like FLAC
 is served from the FLAC. Details: CDRipPipeline's and LocalBeat's
 CLAUDE.md.
 
+## Plan
+
+Build and test plan (milestones M0–M8, test layers): **`docs/plan.md`**.
+Proposed so far, not decided: Ansible against stock Debian (tested in a
+Debian VM on the laptop), image baked later; Navidrome vs own API settled
+by acceptance tests. First step: M0, measure Opus encode speed on the Pi 4.
+
 ## Open questions
 
 - Build the image how: Debian + a provisioning script/Ansible, pi-gen, or
