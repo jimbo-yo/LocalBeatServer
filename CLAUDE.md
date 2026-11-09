@@ -26,7 +26,7 @@ here, update that note too (and the other way round).
   the user's Fios router (public IPv4, 200/200 Mbps). Server tunnel address
   10.8.0.1/24; one peer (key) per phone; split tunnel on the phones
   (`AllowedIPs = 10.8.0.1/32`, LocalBeat only). The music service binds to
-  10.8.0.1 only, backed by nftables. Config examples are in the design note.
+  10.8.0.1 only, backed by nftables. Configs: `docs/wireguard.md`.
 - **Dynamic DNS via AWS Route 53** (the user works with AWS): a job on the Pi
   updates an A record when the Fios IP changes, using an IAM user allowed to
   change only that record.
@@ -40,119 +40,27 @@ here, update that note too (and the other way round).
 - **Serving:** Navidrome (Subsonic/OpenSubsonic API) is the suggested starting
   point; or our own small catalogue + file protocol. Not decided.
 
-## WireGuard (the user knows IPsec / SSL VPNs, not WireGuard)
+## Remote access and phone setup (decided 2026-11-08; details: `docs/wireguard.md`)
 
-A layer-3 VPN in the Linux kernel (since 5.6), UDP only, ~4,000 lines.
+- Plain WireGuard, one peer (key) per phone, no `PersistentKeepalive`;
+  phones use the official WireGuard app with a split tunnel to 10.8.0.1
+  only (LocalBeat only, Always-on VPN).
+- Setting up a phone: two QR codes, Pi headless. (1) the phone's WireGuard
+  config, printed over SSH with `qrencode -t ansiutf8` and scanned in the
+  WireGuard app (holds the private key: show once, then delete it from the
+  Pi); (2) LocalBeat's server address + token, typed or as a
+  `localbeat://connect?...` link opened by the camera app. LocalBeat never
+  handles WireGuard keys.
+- Suggested (not yet agreed): an `add-person NAME` script first; an admin
+  page later.
 
-- **Fixed crypto** (Curve25519, ChaCha20-Poly1305, BLAKE2s): no negotiation;
-  a broken primitive means a new protocol version. Runs fast on the Pi 4,
-  which has no AES instructions.
-- **Identity is a public key per peer**, like SSH: no certificates, no PKI,
-  no users or MFA.
-- **Cryptokey routing**: a peer's `AllowedIPs` is the routing table outbound
-  (these destinations go to this peer) and the ACL inbound (a decrypted packet
-  must come from an address in its sender's list).
-- **No SAs**: handshake when traffic flows, rekey every 2 minutes, silent when
-  idle. **Roaming built in** (endpoint follows the last authenticated packet:
-  Wi-Fi → LTE mid-song just works). **Silent to scanners** (no reply to
-  unauthenticated packets). **No address assignment**: tunnel IPs are static.
+## Capacity (details: `docs/capacity.md`)
 
-Server `/etc/wireguard/wg0.conf` (`systemctl enable --now wg-quick@wg0`):
-
-```ini
-[Interface]
-Address    = 10.8.0.1/24
-ListenPort = 51820
-PrivateKey = <pi private key>
-
-[Peer]                      # the user's phone
-PublicKey  = <phone public key>
-AllowedIPs = 10.8.0.2/32
-
-[Peer]                      # the son's phone
-PublicKey  = <son's phone public key>
-AllowedIPs = 10.8.0.3/32
-```
-
-Phone config (loaded into the WireGuard app by QR code):
-
-```ini
-[Interface]
-Address    = 10.8.0.2/32
-PrivateKey = <phone private key>
-
-[Peer]
-PublicKey  = <pi public key>
-Endpoint   = music.<domain>:51820
-AllowedIPs = 10.8.0.1/32    # split tunnel: only the music server
-```
-
-- Keys: `wg genkey | tee phone.key | wg pubkey > phone.pub`.
-- **No `PersistentKeepalive`**: the phone always starts the conversation
-  (opening the NAT mapping) and the Pi only replies, so an idle tunnel sends
-  nothing and costs the phone no battery.
-- **One peer per person**: removing someone = delete their `[Peer]` block,
-  then `wg syncconf wg0 <(wg-quick strip wg0)` (applies without dropping the
-  others).
-- The music service listens on 10.8.0.1 only, plus an nftables rule. From the
-  internet the only open port is UDP 51820, and it's silent.
-
-## Setting up a phone (decided 2026-11-08)
-
-Two steps, two QR codes. The Pi stays headless: no monitor, no X session.
-
-1. **Tunnel: the official WireGuard app** (existing, free, open source, by
-   the WireGuard project; Play Store / F-Droid; nothing of ours).
-   - On the Pi: make a peer for the phone, add it to `wg0.conf`, write the
-     phone's config, print it as a QR code in the terminal over SSH from the
-     laptop: `qrencode -t ansiutf8 < phone.conf`.
-   - In the app: **+** → **Scan from QR code**. Optionally "included
-     applications" = LocalBeat only, and Android's **Always-on VPN** for it
-     (Settings → Network → VPN).
-   - That QR holds the phone's **private key**: show it once, scan it on the
-     spot, never screenshot/email/text it, then delete the config and key from
-     the Pi. Leaked: remove the peer, make a new one.
-2. **LocalBeat: server address + login/token.** Typed into LocalBeat's
-   Settings ("Use remote server", Connected edition), or a second QR with a
-   link like `localbeat://connect?server=10.8.0.1:4533&token=…`: the phone's
-   normal camera app opens the link and LocalBeat fills in its settings (no
-   camera permission or scanner in LocalBeat). LocalBeat never handles
-   WireGuard keys.
-
-Later (other people): a small admin page on the server, LAN-only, with "Add a
-person" that makes the peer and shows both QR codes, numbered 1 and 2. Suggested
-(not yet agreed): start with a script, `add-person NAME` → peer + both QRs
-in the terminal.
-
-## Capacity (estimates, 2026-11-08)
-
-- **Users:** the user and their son to start; at most ~10 people.
-- **Pi 4 is enough**, not just for testing. Serving files, WireGuard and
-  Navidrome (~100-200 MB RAM; a 2 GB Pi is plenty) are light. The real work is
-  making Opus: estimated 5-15 s per song per core (4 cores), only on a song's
-  first request thanks to the cache. Real-time streaming to 10 people is far
-  below that. **Measure first:** `time opusenc --bitrate 160 song.flac /tmp/t.opus`;
-  under ~5 s per song and the first-play wait won't matter.
-- **Network:** Fios 200/200 Mbps symmetric, public IPv4 (no CGNAT expected;
-  check). Hundreds of Opus streams (160 kbps) or 100+ FLAC (~1 Mbps).
-- **Streaming:** encode the whole song first (a few seconds) and serve it from
-  the cache, so HTTP range requests (seeking) work; streaming the encoder's
-  output directly can't seek.
-
-## For other people later
-
-- WireGuard plus a port forward is a real hurdle for non-network people.
-  **Tailscale** is WireGuard with automatic keys and NAT traversal (no port
-  forward) but needs a Tailscale account (third party); **Headscale** is its
-  self-hosted coordination server.
-- Copyright: copying your own CDs for yourself is fine in many places; giving
-  other people access to the rips may not be. Worth knowing before inviting
-  people outside the household. (The user's own call.)
-- Play Store (for LocalBeat): own-server music clients are an accepted
-  category (Plex, Jellyfin, Symfonium, Subsonic clients). Avoid real album
-  covers/artists in store screenshots and wording like "free music" or "share
-  your library with friends"; never ship a default server or server
-  directory. Details in LocalBeat's design note.
+Up to ~10 users (the user and their son first). The Pi 4 is enough; the only
+real work is making Opus on a song's first request (measure `opusenc` first).
+Fios 200/200 is not a limit. Encode whole songs before serving so seeking
+works. For other people later: Tailscale/Headscale, a copyright caution, Play
+Store presentation rules (in the doc).
 
 ## Library layout (contract with CDRipPipeline)
 
