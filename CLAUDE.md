@@ -107,6 +107,12 @@ CLAUDE.md.
   while transcoding (chunked, `Accept-Ranges: none`, no length: no seeking;
   6.8 s for a 4:50 song on the laptop); **later** requests come from the
   transcode cache with full range support. Default cache 100 MB: raise it
+- `dev/navidrome/navidrome.sh` raises the transcode cache to 2 GB. LocalBeat
+  fetches a server song whole as it starts, then reloads it on seek (seekable
+  from the cache). That takes a while for long tracks (a ~70 min recording:
+  ~1.5 min on the laptop). The proper fix belongs in the Rust server: seekable
+  Opus from the first request. Navidrome's `transcodeOffset` extension
+  (start converting at a time) was the alternative; not used
 - Output: header gain 0 dB, tags copied, but **no embedded cover**. RG/R128
   stripping not yet proven (needs a fixture with those tags)
 - It groups albums its own way (`(What’s the Story)…` curly under Oasis and

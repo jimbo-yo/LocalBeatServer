@@ -24,6 +24,8 @@ start)
         -e ND_DATAFOLDER=/data \
         -e ND_LOGLEVEL=info \
         -e ND_SCANNER_SCHEDULE="@every 1h" \
+        `# Converted Opus is served with seeking only from this cache (default 100 MB).` \
+        -e ND_TRANSCODINGCACHESIZE=2GB \
         `# No data collection, no third-party services (LocalBeat's principle).` \
         `# Navidrome's anonymous usage statistics are on by default:` \
         -e ND_ENABLEINSIGHTSCOLLECTOR=false \
