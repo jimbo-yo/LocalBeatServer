@@ -81,6 +81,20 @@ can't be played, PDFs): served too, converted to Opus on demand like FLAC
 is served from the FLAC. Details: CDRipPipeline's and LocalBeat's
 CLAUDE.md.
 
+## Our own server in Rust (decided 2026-11-09)
+
+- After the client works against Navidrome: a **Rust** server implementing the
+  OpenSubsonic subset LocalBeat uses (~15 endpoints; no web UI), ~3–5k lines.
+  Fixes what the trial found: encode whole songs before serving (seekable on
+  first play), embed the cover, strip RG/R128, prefer FLAC over duplicates.
+  One binary for the Pi, Linux and Windows (systemd / Windows service).
+  Opus encoding stays libopus (via ffmpeg/opusenc first, maybe FFI later)
+- **Both servers stay supported.** LocalBeat uses only the standard subset
+  both implement; extras are named OpenSubsonic extensions
+  (`getOpenSubsonicExtensions`) that LocalBeat uses only when the server
+  declares them, falling back otherwise. Detect capabilities, not server
+  names. Acceptance tests are marked core (both must pass) or per extension
+
 ## Navidrome trial (dev/navidrome, 0.64.2, 2026-11-09)
 
 - Laptop stand-in: `dev/navidrome/navidrome.sh start` (Docker, no compose on
