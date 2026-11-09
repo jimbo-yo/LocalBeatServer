@@ -1,0 +1,26 @@
+# LocalBeat server settings. Copy to localbeat-server.toml (not in git: it
+# holds passwords) and run: localbeat-server localbeat-server.toml
+
+# Where to listen. On the Pi, the WireGuard address only (10.8.0.1:4533), so
+# nothing is reachable from the internet or the home network.
+listen = "127.0.0.1:4534"
+
+# Music folders, read only. The FLAC masters, plus the Miscellaneous area
+# (AAC / MP3 / Opus are served as they are).
+libraries = ["/home/me/Music/FLAC", "/home/me/Music/Miscellaneous"]
+
+# Converted Opus copies (~1/5 the size of the FLAC). Disposable: delete it any
+# time and it rebuilds in the background.
+cache = "/home/me/.cache/localbeat-server"
+
+# Cores for background conversion (default: all but one).
+# workers = 3
+
+# How often to look for new or changed files, in minutes.
+rescan_minutes = 10
+
+# One per person. LocalBeat's Settings → Music server takes the same name and
+# password (Subsonic's token auth: the password never crosses the network).
+[[user]]
+name = "jim"
+password = "change me"

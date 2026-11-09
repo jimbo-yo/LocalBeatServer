@@ -24,8 +24,12 @@ here, update that note too (and the other way round).
 - **Hardware:** the user's spare Raspberry Pi 4 to start (Pi 5 or a mini PC
   later if needed). Music on a USB 3 disk (not the SD card; powered enclosure
   for a hard drive), wired Ethernet, heatsink/fan for sustained encoding.
-- **OS:** Debian minimal (or Alpine). OpenSSH (key-only, LAN), WireGuard,
-  dynamic-DNS updater, unattended upgrades; nothing else.
+- **OS: Raspberry Pi OS Lite, 64-bit** (decided 2026-11-09): Debian 13 for the
+  Pi, no desktop; keeps rpi-eeprom firmware updates and `vcgencmd` (M0). Flash
+  with Raspberry Pi Imager, pre-setting hostname, user and SSH key (turn off
+  Imager's statistics if it offers them). Must be arm64. Then OpenSSH
+  (key-only, LAN), WireGuard, the dynamic-DNS updater, unattended upgrades;
+  nothing else.
 - **Remote access: WireGuard, never open SSH.** UDP 51820 port-forwarded on
   the user's Fios router (public IPv4, 200/200 Mbps). Server tunnel address
   10.8.0.1/24; one peer (key) per phone; split tunnel on the phones
@@ -89,11 +93,88 @@ CLAUDE.md.
   first play), embed the cover, strip RG/R128, prefer FLAC over duplicates.
   One binary for the Pi, Linux and Windows (systemd / Windows service).
   Opus encoding stays libopus (via ffmpeg/opusenc first, maybe FFI later)
+- **Started 2026-11-09, instead of Navidrome on the Pi** (user: don't spend
+  time setting Navidrome up on the Pi; go straight to a server that does just
+  what LocalBeat needs). Navidrome stays the laptop reference for the tests.
+- **Opus: pre-converted in the background** (user, 2026-11-09), replacing
+  "on demand + size-limited cache". Measured: `opusenc` at ~50× real time per
+  core on the laptop (9.5 min song: 11 s); the Pi 4 is probably ~10×, so a
+  70-min track would take ~7 min on demand, too slow for a first play. So the
+  server converts the whole library while idle (~6 h of Pi time once for
+  today's library, ~2.2 GB of Opus for 9.8 GB of FLAC) and new rips as they
+  arrive; on-demand conversion only as a fallback (streamed while
+  converting). The Opus cache is disposable: delete it any time, it rebuilds.
+  Same settings as CDRipPipeline's `flac2phone.sh`: strip REPLAYGAIN_* and
+  R128_* from a temporary copy, then `opusenc --bitrate 160` (tags and cover
+  copied by opusenc)
 - **Both servers stay supported.** LocalBeat uses only the standard subset
   both implement; extras are named OpenSubsonic extensions
   (`getOpenSubsonicExtensions`) that LocalBeat uses only when the server
   declares them, falling back otherwise. Detect capabilities, not server
   names. Acceptance tests are marked core (both must pass) or per extension
+
+## The Rust server (`server/`)
+
+```sh
+cd server
+cargo build --release
+cargo test
+cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not in git
+./target/release/localbeat-server localbeat-server.toml
+```
+
+- Fedora's Rust (1.99, no rustup). Needs `opusenc` and `metaflac` on PATH
+- **Ask before building** while the user runs other heavy builds (e.g. the CD
+  ripper): the laptop can't take two at once (user, 2026-11-09)
+- Laptop dev config: `server/localbeat-server.toml`, port 4534 (Navidrome
+  keeps 4533), same `dev` login as `dev/navidrome`, `workers = 1` (the first
+  start converts the whole library in the background). Phone:
+  `adb reverse tcp:4534 tcp:4534`, LocalBeat address `http://127.0.0.1:4534`
+- Code: `config.rs` (TOML), `library.rs` (scan with lofty, album grouping,
+  covers, rescans reuse unchanged files), `opus.rs` (FLAC→Opus like
+  flac2phone.sh; background conversion, on-demand jobs streamed while
+  converting), `subsonic.rs` (auth, JSON responses like Navidrome's: ping,
+  getLicense, getOpenSubsonicExtensions, getMusicFolders, getAlbumList2,
+  getAlbum, getSong, search3 (empty query = everything), getCoverArt,
+  stream, download)
+- Only FLAC is converted; Opus/AAC/MP3 are served as they are (no
+  "min(160 kbps, source)" re-encoding yet). Responses are JSON only (`f=json`;
+  LocalBeat's choice); no XML yet
+- Still to do: tests against the fixture library, nice'd background
+  conversion, our own OpenSubsonic extensions (e.g. "converted and seekable"),
+  revocable tokens and `add-person`, systemd unit / Windows service, LAN
+  discovery, the admin page (see "Installing and onboarding")
+
+## Installing and onboarding (decided 2026-11-09)
+
+**Runs as a normal background program, no containers** (user: "the less the
+better").
+- Pi / Linux: a **systemd service**, own `localbeat` user, settings
+  `/etc/localbeat/server.toml`, cache `/var/cache/localbeat`, logs in the
+  journal; sandboxed with systemd's own options (read-only system, no home
+  folders). Installed by the Ansible playbook, later a `.deb`
+- Windows (desktop server): a **Windows service** (starts with Windows, no
+  login needed) plus an installer; macOS later via launchd
+- So that it's truly one program everywhere (Windows especially), move the
+  conversion in-process later: decode FLAC in Rust, encode with libopus
+  linked in, same settings as flac2phone.sh, output checked against it.
+  Until then it needs `opusenc` and `metaflac`
+
+**Adding a person:** `add-person NAME` on the server makes a revocable random
+login secret (not a chosen password) and a WireGuard peer, and shows two QR
+codes: (1) the WireGuard config, scanned in the WireGuard app; (2) a
+`localbeat://connect?server=…&user=…&token=…` link, opened by the phone's
+camera, which fills in LocalBeat's settings. Not built yet: the script, the
+tokens, LocalBeat's link handling.
+
+Also decided (user, 2026-11-09):
+- **Home-network discovery:** the server announces itself on the LAN (mDNS),
+  and LocalBeat offers "LocalBeat server found on <computer>" in Settings:
+  no address to type and no WireGuard at home. Away from home still needs
+  WireGuard (or Tailscale/Headscale for other people)
+- **A small admin web page** later ("Add a person" → shows the two QR codes,
+  remove a person), for people who won't use a terminal, e.g. on Windows.
+  Reachable from the LAN / tunnel only, behind an admin login
 
 ## Navidrome trial (dev/navidrome, 0.64.2, 2026-11-09)
 
