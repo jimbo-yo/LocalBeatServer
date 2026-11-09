@@ -40,13 +40,130 @@ here, update that note too (and the other way round).
 - **Serving:** Navidrome (Subsonic/OpenSubsonic API) is the suggested starting
   point; or our own small catalogue + file protocol. Not decided.
 
+## WireGuard (the user knows IPsec / SSL VPNs, not WireGuard)
+
+A layer-3 VPN in the Linux kernel (since 5.6), UDP only, ~4,000 lines.
+
+- **Fixed crypto** (Curve25519, ChaCha20-Poly1305, BLAKE2s): no negotiation;
+  a broken primitive means a new protocol version. Runs fast on the Pi 4,
+  which has no AES instructions.
+- **Identity is a public key per peer**, like SSH: no certificates, no PKI,
+  no users or MFA.
+- **Cryptokey routing**: a peer's `AllowedIPs` is the routing table outbound
+  (these destinations go to this peer) and the ACL inbound (a decrypted packet
+  must come from an address in its sender's list).
+- **No SAs**: handshake when traffic flows, rekey every 2 minutes, silent when
+  idle. **Roaming built in** (endpoint follows the last authenticated packet:
+  Wi-Fi → LTE mid-song just works). **Silent to scanners** (no reply to
+  unauthenticated packets). **No address assignment**: tunnel IPs are static.
+
+Server `/etc/wireguard/wg0.conf` (`systemctl enable --now wg-quick@wg0`):
+
+```ini
+[Interface]
+Address    = 10.8.0.1/24
+ListenPort = 51820
+PrivateKey = <pi private key>
+
+[Peer]                      # the user's phone
+PublicKey  = <phone public key>
+AllowedIPs = 10.8.0.2/32
+
+[Peer]                      # the son's phone
+PublicKey  = <son's phone public key>
+AllowedIPs = 10.8.0.3/32
+```
+
+Phone config (loaded into the WireGuard app by QR code):
+
+```ini
+[Interface]
+Address    = 10.8.0.2/32
+PrivateKey = <phone private key>
+
+[Peer]
+PublicKey  = <pi public key>
+Endpoint   = music.<domain>:51820
+AllowedIPs = 10.8.0.1/32    # split tunnel: only the music server
+```
+
+- Keys: `wg genkey | tee phone.key | wg pubkey > phone.pub`.
+- **No `PersistentKeepalive`**: the phone always starts the conversation
+  (opening the NAT mapping) and the Pi only replies, so an idle tunnel sends
+  nothing and costs the phone no battery.
+- **One peer per person**: removing someone = delete their `[Peer]` block,
+  then `wg syncconf wg0 <(wg-quick strip wg0)` (applies without dropping the
+  others).
+- The music service listens on 10.8.0.1 only, plus an nftables rule. From the
+  internet the only open port is UDP 51820, and it's silent.
+
+## Setting up a phone (decided 2026-11-08)
+
+Two steps, two QR codes. The Pi stays headless: no monitor, no X session.
+
+1. **Tunnel: the official WireGuard app** (existing, free, open source, by
+   the WireGuard project; Play Store / F-Droid; nothing of ours).
+   - On the Pi: make a peer for the phone, add it to `wg0.conf`, write the
+     phone's config, print it as a QR code in the terminal over SSH from the
+     laptop: `qrencode -t ansiutf8 < phone.conf`.
+   - In the app: **+** → **Scan from QR code**. Optionally "included
+     applications" = LocalBeat only, and Android's **Always-on VPN** for it
+     (Settings → Network → VPN).
+   - That QR holds the phone's **private key**: show it once, scan it on the
+     spot, never screenshot/email/text it, then delete the config and key from
+     the Pi. Leaked: remove the peer, make a new one.
+2. **LocalBeat: server address + login/token.** Typed into LocalBeat's
+   Settings ("Use remote server", Connected edition), or a second QR with a
+   link like `localbeat://connect?server=10.8.0.1:4533&token=…`: the phone's
+   normal camera app opens the link and LocalBeat fills in its settings (no
+   camera permission or scanner in LocalBeat). LocalBeat never handles
+   WireGuard keys.
+
+Later (other people): a small admin page on the server, LAN-only, with "Add a
+person" that makes the peer and shows both QR codes, numbered 1 and 2. Suggested
+(not yet agreed): start with a script, `add-person NAME` → peer + both QRs
+in the terminal.
+
+## Capacity (estimates, 2026-11-08)
+
+- **Users:** the user and their son to start; at most ~10 people.
+- **Pi 4 is enough**, not just for testing. Serving files, WireGuard and
+  Navidrome (~100-200 MB RAM; a 2 GB Pi is plenty) are light. The real work is
+  making Opus: estimated 5-15 s per song per core (4 cores), only on a song's
+  first request thanks to the cache. Real-time streaming to 10 people is far
+  below that. **Measure first:** `time opusenc --bitrate 160 song.flac /tmp/t.opus`;
+  under ~5 s per song and the first-play wait won't matter.
+- **Network:** Fios 200/200 Mbps symmetric, public IPv4 (no CGNAT expected;
+  check). Hundreds of Opus streams (160 kbps) or 100+ FLAC (~1 Mbps).
+- **Streaming:** encode the whole song first (a few seconds) and serve it from
+  the cache, so HTTP range requests (seeking) work; streaming the encoder's
+  output directly can't seek.
+
+## For other people later
+
+- WireGuard plus a port forward is a real hurdle for non-network people.
+  **Tailscale** is WireGuard with automatic keys and NAT traversal (no port
+  forward) but needs a Tailscale account (third party); **Headscale** is its
+  self-hosted coordination server.
+- Copyright: copying your own CDs for yourself is fine in many places; giving
+  other people access to the rips may not be. Worth knowing before inviting
+  people outside the household. (The user's own call.)
+- Play Store (for LocalBeat): own-server music clients are an accepted
+  category (Plex, Jellyfin, Symfonium, Subsonic clients). Avoid real album
+  covers/artists in store screenshots and wording like "free music" or "share
+  your library with friends"; never ship a default server or server
+  directory. Details in LocalBeat's design note.
+
 ## Library layout (contract with CDRipPipeline)
 
 `<library>/Artist/Album/NN. Artist - Title.flac` (multi-CD sets in one folder:
 `2.07. Artist - Title.flac`), `cover.jpg`, embedded front cover, Vorbis
 comments with MusicBrainz IDs, GENRE, ORIGINALDATE (Picard-style names; older
-whipper/cyanrip rips use lowercase keys: compare case-insensitively). Some
-older albums are AAC `.m4a` only. Details: CDRipPipeline's and LocalBeat's
+whipper/cyanrip rips use lowercase keys: compare case-insensitively). Besides the FLAC library
+there's a **Miscellaneous** area (as is: AAC .m4a, MP3, some DRM .m4p that
+can't be played, PDFs): served too, converted to Opus on demand like FLAC
+(lossy sources at min(160 kbps, source bitrate)). An album that exists in both
+is served from the FLAC. Details: CDRipPipeline's and LocalBeat's
 CLAUDE.md.
 
 ## Open questions
@@ -56,3 +173,5 @@ CLAUDE.md.
 - Navidrome vs own API; how LocalBeat authenticates (beyond the WireGuard key).
 - Backups of the library disk.
 - Measure Opus encode speed on the Pi 4 first.
+- LocalBeat login/token: what the `localbeat://connect` link carries, and
+  how tokens are made and revoked on the server.
