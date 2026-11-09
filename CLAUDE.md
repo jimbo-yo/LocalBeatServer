@@ -5,6 +5,10 @@ A small home server for **LocalBeat** (the user's Android music player,
 installable image for a **Raspberry Pi**, that holds the FLAC music library and
 serves it to LocalBeat's Connected edition from anywhere. Started 2026-11-08.
 
+**Two ways to run it (user, 2026-11-09):** the dedicated box (Pi image) and a
+**desktop server**: something a person installs on an existing Linux or
+Windows computer that runs in the background. Same protocol, same tests.
+
 The design so far is in LocalBeat's **`docs/remote-access.md`** (read it
 first); the parts this repo builds are summarised below. If a decision changes
 here, update that note too (and the other way round).
@@ -37,8 +41,11 @@ here, update that note too (and the other way round).
   tags stripped: opusenc turns them into a bogus +99.6 dB header gain), kept
   in a size-limited cache so repeats and seeking are instant. HTTP range
   requests on cached files.
-- **Serving:** Navidrome (Subsonic/OpenSubsonic API) is the suggested starting
-  point; or our own small catalogue + file protocol. Not decided.
+- **Serving: Navidrome to start** (user, 2026-11-09), Subsonic/OpenSubsonic
+  API; own protocol only if the trial fails something important. Navidrome
+  runs natively on Linux, Windows and macOS (and installs as a service), so it
+  suits the desktop server too. Client work comes first, against Navidrome
+  on the laptop: `dev/navidrome/navidrome.sh` (findings below).
 
 ## Remote access and phone setup (decided 2026-11-08; details: `docs/wireguard.md`)
 
@@ -74,6 +81,24 @@ can't be played, PDFs): served too, converted to Opus on demand like FLAC
 is served from the FLAC. Details: CDRipPipeline's and LocalBeat's
 CLAUDE.md.
 
+## Navidrome trial (dev/navidrome, 0.64.2, 2026-11-09)
+
+- Laptop stand-in: `dev/navidrome/navidrome.sh start` (Docker, no compose on
+  this laptop; `label=disable` for SELinux; library read-only; DB in
+  `dev/navidrome/data/`, which also holds the dev login, not in git)
+- Its anonymous usage statistics are **on by default**: always set
+  `ND_ENABLEINSIGHTSCOLLECTOR=false` and `ND_ENABLEEXTERNALSERVICES=false`
+  (Last.fm, Deezer, Spotify). The scan setting is `ND_SCANNER_SCHEDULE`
+- Opus via `stream?format=opus&maxBitRate=160`: the **first** request streams
+  while transcoding (chunked, `Accept-Ranges: none`, no length: no seeking;
+  6.8 s for a 4:50 song on the laptop); **later** requests come from the
+  transcode cache with full range support. Default cache 100 MB: raise it
+- Output: header gain 0 dB, tags copied, but **no embedded cover**. RG/R128
+  stripping not yet proven (needs a fixture with those tags)
+- It groups albums its own way (`(What’s the Story)…` curly under Oasis and
+  straight under Various Artists appear as two): LocalBeat should fetch songs
+  with tags and group them with its own `Library.kt`
+
 ## Plan
 
 Build and test plan (milestones M0–M8, test layers): **`docs/plan.md`**.
@@ -85,7 +110,8 @@ by acceptance tests. First step: M0, measure Opus encode speed on the Pi 4.
 
 - Build the image how: Debian + a provisioning script/Ansible, pi-gen, or
   Yocto/Buildroot for a true appliance?
-- Navidrome vs own API; how LocalBeat authenticates (beyond the WireGuard key).
+- How LocalBeat authenticates (beyond the WireGuard key): Subsonic token
+  auth is md5(password + salt); OK inside WireGuard? API keys?
 - Backups of the library disk.
 - Measure Opus encode speed on the Pi 4 first.
 - LocalBeat login/token: what the `localbeat://connect` link carries, and
