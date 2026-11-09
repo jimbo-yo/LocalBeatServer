@@ -1,0 +1,6 @@
+# Keys and secrets never go in the repo
+*.key
+*.pem
+*private*
+wg*.conf
+*.swp
