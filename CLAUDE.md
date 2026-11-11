@@ -43,7 +43,7 @@ here, update that note too (and the other way round).
   updates an A record when the Fios IP changes, using an IAM user allowed to
   change only that record.
 - **Library:** FLAC only, the master copies, pushed from the laptop by
-  CDRipPipeline (ripshelf) over SSH on the LAN. No stored Opus copies.
+  CDRipPipeline (LocalBeat Studio, formerly ripshelf) over SSH on the LAN. No stored Opus copies.
 - **Opus on demand:** made when the phone asks for a song, with
   CDRipPipeline's settings (160 kbps, tags + cover copied, ReplayGain/R128
   tags stripped: opusenc turns them into a bogus +99.6 dB header gain), kept

@@ -46,7 +46,7 @@ Each one is useful and tested on its own.
 | **M3** | WireGuard role plus `add-peer` / `remove-peer` scripts (QR in the terminal, private key deleted afterwards, `wg syncconf`) | Simulated phone peers in network namespaces pass the network tests |
 | **M4** | Route 53 dynamic-DNS updater (systemd timer) plus a least-privilege IAM policy | Updates a test record; IAM policy simulator denies every other record |
 | **M5** | Music service: Navidrome trial, decide, then build or configure | Acceptance tests pass |
-| **M6** | Library push from ripshelf: rsync over SSH, key limited by `rrsync` to the library folder | A push from CDRipPipeline lands and the catalogue picks it up |
+| **M6** | Library push from LocalBeat Studio (was ripshelf): rsync over SSH, key limited by `rrsync` to the library folder | A push from CDRipPipeline lands and the catalogue picks it up |
 | **M7** | Deploy to the Pi: Fios port forward, CGNAT check (router WAN IP = public IP), test from a phone on LTE | Plays from outside the house; nothing visible to a port scan |
 | **M8** | Later: image build, library-disk backups, admin page ("Add a person") | |
 
