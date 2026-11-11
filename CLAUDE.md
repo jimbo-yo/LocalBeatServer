@@ -235,3 +235,12 @@ by acceptance tests. First step: M0, measure Opus encode speed on the Pi 4.
 - Measure Opus encode speed on the Pi 4 first.
 - LocalBeat login/token: what the `localbeat://connect` link carries, and
   how tokens are made and revoked on the server.
+
+## The LocalBeat mark (shared by the suite)
+
+A gold disc (#F2B33D) with a navy (#1B2A3A) eighth note, on navy: the phone
+app's launcher icon (`app/src/main/res/drawable/ic_launcher_foreground.xml`),
+also LocalBeat Studio's app icon and sidebar logo (CDRipPipeline
+`app/gui/assets/localbeat.svg`, `theme::logo`) and LocalBeatServer's.
+`docs/brand/localbeat.svg` is the same mark as an SVG (108-unit space like
+the adaptive icon). Change it in all three repos together.
