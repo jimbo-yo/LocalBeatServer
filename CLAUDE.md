@@ -21,6 +21,10 @@ here, update that note too (and the other way round).
 
 ## Decided so far (from the design note)
 
+- **Hardware update (user, 2026-11-11):** the server will now be a **Mac
+  Mini (2012)**, being upgraded to a 1 TB SSD. The Pi-specific notes below
+  (image, Raspberry Pi OS, Imager) need revisiting for it: likely a plain
+  64-bit Linux install (x86_64), same systemd service
 - **Hardware:** the user's spare Raspberry Pi 4 to start (Pi 5 or a mini PC
   later if needed). Music on a USB 3 disk (not the SD card; powered enclosure
   for a hard drive), wired Ethernet, heatsink/fan for sustained encoding.
