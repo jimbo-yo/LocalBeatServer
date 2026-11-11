@@ -336,7 +336,7 @@ pub fn song_json(s: &Song, album: &Album) -> Value {
         "created": iso8601(s.modified),
         "type": "music",
         "isVideo": false,
-        "musicBrainzId": s.musicbrainz_track_id,
+        "musicBrainzId": s.musicbrainz_recording_id,
     });
     if converted {
         v["transcodedSuffix"] = json!("opus");

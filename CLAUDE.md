@@ -124,6 +124,15 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
 ```
 
 - Fedora's Rust (1.99, no rustup). Needs `opusenc` and `metaflac` on PATH
+- Tests: `cargo test` (~10 s). `tests/make-fixtures.sh` generates a small fake
+  library (sine waves: Picard and lowercase keys, ReplayGain/R128 tags,
+  multi-disc, curly quotes, non-ASCII, AAC/MP3, an AAC duplicate of a FLAC
+  album, a damaged ID3 year, .m4p, PDF); needs sox, flac, metaflac, ffmpeg,
+  ImageMagick. `tests/real_library.rs` scans `~/Music/FLAC` and
+  `~/Music/Miscellaneous` when present: no FLAC may be left out; it lists
+  files with problems (e.g. no length in the header) without failing.
+  The code is a library (`src/lib.rs`) plus a thin `main.rs`, so tests drive
+  the router in-process
 - **Ask before building** while the user runs other heavy builds (e.g. the CD
   ripper): the laptop can't take two at once (user, 2026-11-09)
 - Laptop dev config: `server/localbeat-server.toml`, port 4534 (Navidrome
@@ -140,7 +149,12 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
 - Only FLAC is converted; Opus/AAC/MP3 are served as they are (no
   "min(160 kbps, source)" re-encoding yet). Responses are JSON only (`f=json`;
   LocalBeat's choice); no XML yet
-- Still to do: tests against the fixture library, nice'd background
+- An album both in FLAC and as a lossy copy (same MusicBrainz release, or
+  same album artist + title, folded) is served from the FLAC only. Files
+  whose tags lofty rejects (an ID3 year "19__") are re-read in relaxed mode
+  (broken items dropped, nothing guessed). A song's `musicBrainzId` is the
+  recording (Vorbis `MUSICBRAINZ_TRACKID`)
+- Still to do: nice'd background
   conversion, our own OpenSubsonic extensions (e.g. "converted and seekable"),
   revocable tokens and `add-person`, systemd unit / Windows service, LAN
   discovery, the admin page (see "Installing and onboarding")

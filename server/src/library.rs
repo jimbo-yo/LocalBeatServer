@@ -39,7 +39,8 @@ pub struct Song {
     pub original_date: Option<(u32, u32, u32)>,
     pub genres: Vec<String>,
     pub musicbrainz_album_id: String,
-    pub musicbrainz_track_id: String,
+    /// MUSICBRAINZ_TRACKID in Vorbis comments (Picard, whipper, cyanrip): the recording.
+    pub musicbrainz_recording_id: String,
     pub has_picture: bool,
     pub album_id: String,
 }
@@ -154,7 +155,18 @@ pub fn scan(libraries: &[PathBuf], previous: Option<&Catalogue>) -> Catalogue {
 }
 
 fn read_song(path: &Path, rel: &str, suffix: &str, size: u64, modified: u64) -> anyhow::Result<Song> {
-    let file = lofty::read_from_path(path)?;
+    // A damaged tag (an ID3 year "19__" in one old MP3) makes the normal read
+    // refuse the whole file; read it again skipping what can't be read, rather
+    // than leave the song out. Nothing is guessed: broken items are dropped.
+    let file = match lofty::read_from_path(path) {
+        Ok(f) => f,
+        Err(e) => {
+            let relaxed = lofty::config::ParseOptions::new().parsing_mode(lofty::config::ParsingMode::Relaxed);
+            let f = lofty::probe::Probe::open(path)?.options(relaxed).read().map_err(|_| e)?;
+            tracing::warn!("{}: damaged tags, read what could be read", path.display());
+            f
+        }
+    };
     let props = file.properties();
     let tag = file.primary_tag().or_else(|| file.first_tag());
     let get = |k: ItemKey| tag.and_then(|t| t.get_string(k)).map(|s| s.trim().to_string()).unwrap_or_default();
@@ -193,7 +205,7 @@ fn read_song(path: &Path, rel: &str, suffix: &str, size: u64, modified: u64) -> 
         original_date: parse_date(&get(ItemKey::OriginalReleaseDate)),
         genres,
         musicbrainz_album_id: get(ItemKey::MusicBrainzReleaseId).to_lowercase(),
-        musicbrainz_track_id: get(ItemKey::MusicBrainzTrackId),
+        musicbrainz_recording_id: get(ItemKey::MusicBrainzRecordingId),
         has_picture: !pictures.is_empty(),
         album_id: String::new(),
     })
@@ -221,6 +233,11 @@ fn album_key(s: &Song) -> String {
     }
 }
 
+fn tag_key(s: &Song) -> String {
+    format!("{}\0{}", fold(s.filed_under()), fold(&s.album))
+}
+
+/// The most common value; on a tie, the one seen first (track order).
 fn most_common<'a>(values: impl Iterator<Item = &'a str>) -> String {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     let mut order = Vec::new();
@@ -231,7 +248,39 @@ fn most_common<'a>(values: impl Iterator<Item = &'a str>) -> String {
         }
         *c += 1;
     }
-    order.into_iter().max_by_key(|v| counts[v]).unwrap_or_default().to_string()
+    order.iter().rev().max_by_key(|v| counts[*v]).copied().unwrap_or_default().to_string()
+}
+
+/// An album that is both a FLAC rip and an older lossy copy (in Miscellaneous)
+/// is served from the FLAC only: lossy songs in a group that has FLAC go, and
+/// so do lossy-only albums with the same MusicBrainz release or the same album
+/// artist and title (folded) as a FLAC album.
+fn drop_lossy_duplicates(songs: &[Song], groups: &mut HashMap<String, Vec<usize>>) {
+    let is_flac = |i: &usize| songs[*i].suffix == "flac";
+    let mut flac_albums = std::collections::HashSet::new();
+    for (key, members) in groups.iter() {
+        if !key.starts_with("loose:") && members.iter().any(is_flac) {
+            for &i in members.iter() {
+                flac_albums.insert(tag_key(&songs[i]));
+                if !songs[i].musicbrainz_album_id.is_empty() {
+                    flac_albums.insert(format!("mb:{}", songs[i].musicbrainz_album_id));
+                }
+            }
+        }
+    }
+    groups.retain(|key, members| {
+        if key.starts_with("loose:") {
+            return true;
+        }
+        if members.iter().any(is_flac) {
+            members.retain(is_flac);
+            return true;
+        }
+        !members.iter().any(|&i| {
+            flac_albums.contains(&tag_key(&songs[i]))
+                || flac_albums.contains(&format!("mb:{}", songs[i].musicbrainz_album_id))
+        })
+    });
 }
 
 fn build(mut songs: Vec<Song>, covers: &HashMap<PathBuf, PathBuf>) -> Catalogue {
@@ -240,6 +289,8 @@ fn build(mut songs: Vec<Song>, covers: &HashMap<PathBuf, PathBuf>) -> Catalogue 
         let key = if s.album.is_empty() { format!("loose:{}", s.id) } else { album_key(s) };
         groups.entry(key).or_default().push(i);
     }
+    drop_lossy_duplicates(&songs, &mut groups);
+    let kept: std::collections::HashSet<usize> = groups.values().flatten().copied().collect();
     let mut albums = HashMap::new();
     for (key, mut members) in groups {
         let id = format!("a{}", short_hash(&key));
@@ -276,7 +327,8 @@ fn build(mut songs: Vec<Song>, covers: &HashMap<PathBuf, PathBuf>) -> Catalogue 
     }
     let mut albums_by_name: Vec<String> = albums.keys().cloned().collect();
     albums_by_name.sort_by_cached_key(|id| (sort_key(&albums[id].name), sort_key(&albums[id].artist)));
-    let songs: HashMap<String, Song> = songs.into_iter().map(|s| (s.id.clone(), s)).collect();
+    let songs: HashMap<String, Song> =
+        songs.into_iter().enumerate().filter(|(i, _)| kept.contains(i)).map(|(_, s)| (s.id.clone(), s)).collect();
     let mut songs_by_title: Vec<String> = songs.keys().cloned().collect();
     songs_by_title.sort_by_cached_key(|id| sort_key(&songs[id].title));
     Catalogue { songs, albums, albums_by_name, songs_by_title }

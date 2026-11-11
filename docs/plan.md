@@ -41,7 +41,7 @@ Each one is useful and tested on its own.
 | # | Milestone | Done when |
 |---|---|---|
 | **M0** | **Measure the Pi 4.** Stock OS, USB 3 disk, real FLACs: time `opusenc --bitrate 160` single-threaded and 4 in parallel, watch `vcgencmd get_throttled` and temperature, measure disk read speed. | We know songs/minute per core and whether a fan is needed; decides whether the Pi 4 is enough. |
-| **M1** | Repo skeleton, test fixture library, test runner | `make fixtures && make test` runs on the laptop |
+| **M1** | Repo skeleton, test fixture library, test runner (**done** 2026-11-10: `cargo test` in `server/`) | `cargo test` runs on the laptop |
 | **M2** | Base OS role: SSH keys only (LAN only), unattended-upgrades, music disk mounted by UUID with `nofail`, nftables deny-by-default, service user | VM tests pass; a second playbook run changes nothing |
 | **M3** | WireGuard role plus `add-peer` / `remove-peer` scripts (QR in the terminal, private key deleted afterwards, `wg syncconf`) | Simulated phone peers in network namespaces pass the network tests |
 | **M4** | Route 53 dynamic-DNS updater (systemd timer) plus a least-privilege IAM policy | Updates a test record; IAM policy simulator denies every other record |

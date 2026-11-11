@@ -1,0 +1,157 @@
+//! Scanning the fixture library: tags, grouping, covers, what's skipped.
+
+mod common;
+
+use localbeat_server::library::{Catalogue, Cover, scan};
+use std::path::Path;
+
+fn catalogue() -> Catalogue {
+    let root = common::fixtures();
+    scan(&[root.join("FLAC"), root.join("Miscellaneous")], None)
+}
+
+fn album<'a>(cat: &'a Catalogue, name: &str) -> &'a localbeat_server::library::Album {
+    let found: Vec<_> = cat.albums.values().filter(|a| a.name == name).collect();
+    assert_eq!(found.len(), 1, "albums named {name:?}: {:?}", cat.albums.values().map(|a| &a.name).collect::<Vec<_>>());
+    found[0]
+}
+
+fn titles(cat: &Catalogue, name: &str) -> Vec<String> {
+    album(cat, name).songs.iter().map(|id| cat.songs[id].title.clone()).collect()
+}
+
+#[test]
+fn every_playable_file_and_nothing_else() {
+    let cat = catalogue();
+    let mut files: Vec<&str> = cat.songs.values().map(|s| s.rel.as_str()).collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "Björk/Homogénic/01. Björk - Jóga.flac",
+            "Björk/Homogénic/02. Björk & Mark Bell - Hunter.flac",
+            "Bruce Springsteen/Born to Run/01. Bruce Springsteen - Thunder Road.flac",
+            "Bruce Springsteen/Born to Run/02. Bruce Springsteen - Tenth Avenue Freeze‐Out.flac",
+            "Loose Song.flac",
+            "Oasis/(What’s the Story) Morning Glory/01. Oasis - Hello.flac",
+            "Oasis/(What’s the Story) Morning Glory/02. Oasis - Roll With It.flac",
+            "Somebody - Bad Year.mp3",
+            "Somebody - Some MP3.mp3",
+            "The Kinks - Something Else/13 - The Kinks - Waterloo Sunset.m4a",
+            "Various Artists/Two Discs/1.01. Various - One-One.flac",
+            "Various Artists/Two Discs/1.02. Various - One-Two.flac",
+            "Various Artists/Two Discs/2.01. Various - Two-One.flac",
+            "Various Artists/Two Discs/2.07. Various - Two-Seven.flac",
+        ],
+        "no .m4p, no PDF, and the AAC copy of Born to Run gives way to the FLAC"
+    );
+}
+
+#[test]
+fn picard_style_tags() {
+    let cat = catalogue();
+    let a = album(&cat, "Born to Run");
+    assert_eq!(a.artist, "Bruce Springsteen");
+    assert_eq!(a.year, 2014, "DATE is the CD's release");
+    assert_eq!(a.original_date, Some((1975, 8, 25)));
+    assert_eq!(a.genres, ["Rock", "Heartland Rock"]);
+    assert_eq!(a.musicbrainz_id, "aaaaaaaa-0000-4000-8000-000000000001");
+    assert!(matches!(&a.cover, Some(Cover::Embedded(_))), "embedded cover preferred: {:?}", a.cover);
+    assert_eq!(titles(&cat, "Born to Run"), ["Thunder Road", "Tenth Avenue Freeze‐Out"]);
+    let s = &cat.songs[&a.songs[0]];
+    assert_eq!((s.track, s.disc, s.suffix.as_str()), (1, 1, "flac"));
+    assert_eq!(s.musicbrainz_recording_id, "bbbbbbbb-0000-4000-8000-000000000001");
+    assert!(s.duration_secs == 3, "duration {}", s.duration_secs);
+}
+
+#[test]
+fn lowercase_tags_and_non_ascii() {
+    let cat = catalogue();
+    let a = album(&cat, "Homogénic");
+    assert_eq!(a.artist, "Björk");
+    assert_eq!(a.original_date, Some((1997, 0, 0)), "ORIGINALYEAR counts as the original date");
+    assert_eq!(a.genres, ["Electronic"]);
+    assert!(matches!(&a.cover, Some(Cover::File(p)) if p.ends_with("cover.jpg")), "{:?}", a.cover);
+    assert_eq!(titles(&cat, "Homogénic"), ["Jóga", "Hunter"]);
+    let hunter = cat.songs.values().find(|s| s.title == "Hunter").unwrap();
+    assert_eq!(hunter.artist, "Björk, Mark Bell", "one ARTIST value per artist");
+}
+
+#[test]
+fn multi_disc_order() {
+    let cat = catalogue();
+    assert_eq!(titles(&cat, "Two Discs"), ["One-One", "One-Two", "Two-One", "Two-Seven"]);
+    let a = album(&cat, "Two Discs");
+    assert_eq!(a.artist, "Various Artists");
+    let last = &cat.songs[a.songs.last().unwrap()];
+    assert_eq!((last.disc, last.track), (2, 7), "TRACKNUMBER \"7/12\"");
+    assert_eq!(a.cover.as_ref().map(|_| ()), None);
+}
+
+#[test]
+fn quotes_and_case_fold_into_one_album() {
+    let cat = catalogue();
+    let oasis: Vec<_> = cat.albums.values().filter(|a| a.name.contains("Morning Glory")).collect();
+    assert_eq!(oasis.len(), 1, "curly/straight quotes and case are one album");
+    assert_eq!(oasis[0].songs.len(), 2);
+}
+
+#[test]
+fn loose_files_and_miscellaneous() {
+    let cat = catalogue();
+    let loose = album(&cat, "Loose Song");
+    assert_eq!(loose.songs.len(), 1);
+    let kinks = album(&cat, "Something Else");
+    let s = &cat.songs[&kinks.songs[0]];
+    assert_eq!((s.suffix.as_str(), s.track, s.year, s.artist.as_str()), ("m4a", 13, 1967, "The Kinks"));
+    assert!((100..=160).contains(&s.bitrate_kbps), "AAC bitrate {}", s.bitrate_kbps);
+    assert!(kinks.cover.is_none());
+}
+
+#[test]
+fn ids_are_stable_across_scans() {
+    let a = catalogue();
+    let b = catalogue();
+    let mut ids_a: Vec<_> = a.songs.keys().collect();
+    let mut ids_b: Vec<_> = b.songs.keys().collect();
+    ids_a.sort();
+    ids_b.sort();
+    assert_eq!(ids_a, ids_b);
+    let mut al_a: Vec<_> = a.albums.keys().collect();
+    let mut al_b: Vec<_> = b.albums.keys().collect();
+    al_a.sort();
+    al_b.sort();
+    assert_eq!(al_a, al_b);
+}
+
+#[test]
+fn rescan_reuses_unchanged_and_sees_new_files() {
+    let root = common::scratch("rescan-lib");
+    common::make_fixtures(&root);
+    let libs = [root.join("FLAC"), root.join("Miscellaneous")];
+    let first = scan(&libs, None);
+    // A new album arrives; one song is re-ripped (new content, new size).
+    let new_dir = root.join("FLAC/New Artist/New Album");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let src = root.join("FLAC/Loose Song.flac");
+    std::fs::copy(&src, new_dir.join("01. New Artist - New.flac")).unwrap();
+    let joga = root.join("FLAC/Björk/Homogénic/01. Björk - Jóga.flac");
+    common::retag(&joga, "Jóga (re-ripped)");
+    let second = scan(&libs, Some(&first));
+    assert_eq!(second.songs.len(), first.songs.len() + 1);
+    let old = first.songs.values().find(|s| s.title == "Jóga").unwrap();
+    let new = second.songs.values().find(|s| s.path == joga).unwrap();
+    assert_eq!(old.id, new.id, "same file, same ID");
+    assert_eq!(new.title, "Jóga (re-ripped)", "re-read after the change");
+    let hunter = |c: &Catalogue| c.songs.values().find(|s| s.title == "Hunter").unwrap().clone();
+    assert_eq!(hunter(&first).modified, hunter(&second).modified, "unchanged songs reused");
+    assert!(second.songs.values().any(|s| s.path == Path::new(&new_dir).join("01. New Artist - New.flac")));
+}
+
+#[test]
+fn damaged_tags_are_read_as_far_as_possible() {
+    let cat = catalogue();
+    let s = cat.songs.values().find(|s| s.rel == "Somebody - Bad Year.mp3").expect("the file is served");
+    assert_eq!((s.title.as_str(), s.artist.as_str(), s.year), ("Bad Year", "Somebody", 0));
+    assert_eq!(s.duration_secs, 2);
+}
