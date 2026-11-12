@@ -157,6 +157,9 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   whose tags lofty rejects (an ID3 year "19__") are re-read in relaxed mode
   (broken items dropped, nothing guessed). A song's `musicBrainzId` is the
   recording (Vorbis `MUSICBRAINZ_TRACKID`)
+- Request log: one line per call (`localbeat_server::http`: method, u, id,
+  type, format, maxBitRate, query, status, ms to headers, Range), never the
+  login (`t`/`s`/`p`); getCoverArt at debug only. Tested by `tests/logging.rs`
 - Still to do: nice'd background
   conversion, our own OpenSubsonic extensions (e.g. "converted and seekable"),
   revocable tokens and `add-person`, Windows service, LAN
@@ -229,19 +232,20 @@ Also decided (user, 2026-11-09):
 
 ## Plan
 
-Build and test plan (milestones M0–M8, test layers): **`docs/plan.md`**.
-Proposed so far, not decided: Ansible against stock Debian (tested in a
-Debian VM on the laptop), image baked later; Navidrome vs own API settled
-by acceptance tests. First step: M0, measure Opus encode speed on the Pi 4.
+Build and test plan: **`docs/plan.md`** (rewritten 2026-11-11 for the Mac
+Mini). Done: tests, laptop rehearsal. Next: the Mac's base system
+(`host/setup.sh`: plain idempotent scripts, no Ansible), then moving the
+server in (copy library + Opus cache, measure encode speed), WireGuard +
+`add-person`, Route 53, push from LocalBeat Studio, access from outside.
 
 ## Open questions
 
-- Build the image how: Debian + a provisioning script/Ansible, pi-gen, or
-  Yocto/Buildroot for a true appliance?
 - How LocalBeat authenticates (beyond the WireGuard key): Subsonic token
   auth is md5(password + salt); OK inside WireGuard? API keys?
 - Backups of the library disk.
-- Measure Opus encode speed on the Pi 4 first.
+- Encode speed on the Mac Mini (measured by its first conversion run).
+- `listen` on several addresses: LAN (for mDNS discovery at home) and the
+  tunnel (10.8.0.1), each firewalled to its own network.
 - LocalBeat login/token: what the `localbeat://connect` link carries, and
   how tokens are made and revoked on the server.
 

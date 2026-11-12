@@ -1,117 +1,113 @@
-# Plan: building and testing LocalBeatServer (2026-11-08)
+# Plan: building and testing LocalBeatServer
 
-Status: proposed, nothing built. Requirements come from [CLAUDE.md](../CLAUDE.md)
-and LocalBeat's `docs/remote-access.md`.
+First written 2026-11-08 for a Raspberry Pi 4; rewritten 2026-11-11 for the
+**2012 Mac Mini on Fedora Server 44**. Requirements and decisions:
+[CLAUDE.md](../CLAUDE.md) and LocalBeat's `docs/remote-access.md`.
 
-## Two decisions first
+## Where things stand (2026-11-11)
 
-**1. How to build it: provision with Ansible now, bake an image later.**
-Flash a stock Debian arm64 image (or Raspberry Pi OS Lite, which is Debian
-too) and set it up with an Ansible playbook run from the laptop over SSH.
+- **The server is ours, in Rust** (`server/`): the OpenSubsonic subset
+  LocalBeat uses, FLAC converted to Opus in the background. Navidrome stays
+  on the laptop as the reference (`dev/navidrome/`).
+- **Tests:** `cargo test` with a generated fixture library, plus a scan of
+  the real library.
+- **The laptop is the rehearsal.** The server runs there as the same systemd
+  service the Mac will run (`server/dist/`), and was tested from the Pixel 9
+  through `adb reverse`: AAC served as-is, FLAC converted on demand while
+  playing, ranged requests, wrong login refused.
+- **Why the rehearsal holds:** laptop and Mac are both x86_64 on Fedora 44.
+  The binary built here runs there unchanged, and `opusenc`/`metaflac` are
+  the same packages.
 
-- The same playbook runs against a throwaway Debian 13 VM on the laptop
-  (KVM/libvirt), so every change is tested before it touches the Pi.
-- Once it's stable, `pi-gen` or `debos` can wrap the same roles into a
-  flashable image.
-- Yocto/Buildroot is a lot of work and buys nothing until other people
-  install it.
+## How the Mac is set up: scripts, not Ansible
 
-**2. Navidrome or our own API: decide with tests.**
-Write the acceptance tests against the *requirements* first, then give
-Navidrome a short trial against them. Requirements that may be hard for it:
-
-- **Header gain:** ReplayGain/R128 tags must be stripped so the Opus header
-  gain is 0 (Navidrome's transcode command is configurable, so probably fine).
-- **Lossy sources:** Miscellaneous files encode at min(160 kbps, source
-  bitrate).
-- **Duplicates:** an album in both areas is served from the FLAC.
-- **DRM files:** `.m4p` skipped cleanly.
-- **Seeking:** HTTP range requests on transcoded files (unverified whether
-  Navidrome serves transcoded output with a length and range support).
-- **Tokens:** the `localbeat://connect?...token=` flow, revocable tokens.
-
-If Navidrome fails the important ones, our own service is about 1–2k lines:
-catalogue JSON, encode-to-cache, static file serving with range support. The
-tests stay the same either way.
+There is one server, and it's the same OS as the laptop, so small idempotent
+shell scripts are enough (the less the better): `server/dist/install.sh`
+(done) and a `host/setup.sh` for the base system. Ansible can come back if
+there are ever several servers to manage.
 
 ## Milestones
 
-Each one is useful and tested on its own.
-
 | # | Milestone | Done when |
 |---|---|---|
-| **M0** | **Measure the Pi 4.** Stock OS, USB 3 disk, real FLACs: time `opusenc --bitrate 160` single-threaded and 4 in parallel, watch `vcgencmd get_throttled` and temperature, measure disk read speed. | We know songs/minute per core and whether a fan is needed; decides whether the Pi 4 is enough. |
-| **M1** | Repo skeleton, test fixture library, test runner (**done** 2026-11-10: `cargo test` in `server/`) | `cargo test` runs on the laptop |
-| **M2** | Base OS role: SSH keys only (LAN only), unattended-upgrades, music disk mounted by UUID with `nofail`, nftables deny-by-default, service user | VM tests pass; a second playbook run changes nothing |
-| **M3** | WireGuard role plus `add-peer` / `remove-peer` scripts (QR in the terminal, private key deleted afterwards, `wg syncconf`) | Simulated phone peers in network namespaces pass the network tests |
-| **M4** | Route 53 dynamic-DNS updater (systemd timer) plus a least-privilege IAM policy | Updates a test record; IAM policy simulator denies every other record |
-| **M5** | Music service: Navidrome trial, decide, then build or configure | Acceptance tests pass |
-| **M6** | Library push from LocalBeat Studio (was ripshelf): rsync over SSH, key limited by `rrsync` to the library folder | A push from CDRipPipeline lands and the catalogue picks it up |
-| **M7** | Deploy to the Pi: Fios port forward, CGNAT check (router WAN IP = public IP), test from a phone on LTE | Plays from outside the house; nothing visible to a port scan |
-| **M8** | Later: image build, library-disk backups, admin page ("Add a person") | |
+| **M0** | **Laptop rehearsal** (**done** 2026-11-11): service installed with `install.sh`, played from the phone | Phone plays FLAC and AAC through the service |
+| **M1** | Tests (**done** 2026-11-10): fixtures, API, conversion | `cargo test` passes |
+| **M2** | **Mac Mini base system** (`host/setup.sh`): Fedora Server 44 on the SSD, music at `/srv/music`, SSH keys only, `dnf-automatic` for security updates, firewalld deny-by-default, power-on after a power cut, fan control, runs headless | A pulled plug and a reboot both come back unattended; a second run of the script changes nothing |
+| **M3** | **Server on the Mac:** copy library and cache over, `install.sh`, measure encode speed, play from the phone on the home network | Phone plays from the Mac; per-core encode speed known |
+| **M4** | WireGuard plus `add-person NAME` (peer + revocable token, two QR codes) | VM tests pass; a peer added and removed on the Mac |
+| **M5** | Route 53 dynamic DNS (systemd timer) plus a least-privilege IAM user | Updates the record; the IAM policy simulator denies every other record |
+| **M6** | Library push from LocalBeat Studio: rsync over SSH, key limited by `rrsync` to `/srv/music` | A new rip lands, gets scanned and converted |
+| **M7** | Away from home: Fios port forward, CGNAT check (router WAN IP = public IP), phone on LTE | Plays outside the house; a port scan sees nothing |
+| **M8** | Later: Fedora package (RPM), library backups, LAN discovery (mDNS), admin page, Windows service | |
+
+### M2: the Mac Mini
+
+- **Install:** Fedora Server 44 x86_64 on a USB stick; boot it by holding
+  Option (Alt) at the chime. Wired Ethernet only (its Broadcom Wi-Fi needs a
+  proprietary driver; not wanted).
+- **Power-on after a power cut:** macOS's setting doesn't survive on Linux.
+  The usual fix for this model is a register write at every boot
+  (`setpci -s 0:1f.0 0xa4.b=0`, in a small systemd unit); prove it by
+  pulling the plug.
+- **Fan control:** `applesmc` plus `mbpfan`, so long conversions don't run
+  hot. Check the temperature during M3's full conversion.
+- **Firewall:** firewalld (Fedora's default, nftables underneath). For now
+  SSH from the LAN only; later the music port on the tunnel only, plus
+  WireGuard's UDP 51820.
+- **Updates:** `dnf-automatic` applying security updates. A major Fedora
+  upgrade about once a year, done by hand, after the laptop has gone first.
+
+### M3: moving in
+
+- Copy with `rsync -a` (it keeps modification times). The Opus cache is
+  keyed by each song's path inside the library plus its modification time
+  and size, so the laptop's `/var/cache/localbeat/opus` can be copied too and
+  nothing is converted again.
+- **Encode speed:** the server logs each conversion's time
+  (`journalctl -u localbeat-server | grep converted`), so the first
+  conversion of new songs on the Mac *is* the benchmark. Then decide
+  `workers` (all cores but one, or fewer if it runs hot).
+- **Reaching it before WireGuard:** listen on the Mac's LAN address with the
+  port open to the home network only.
+- **To decide:** at home the phone should find the server on the LAN (mDNS,
+  decided), but away from home the service should only be reachable through
+  the tunnel (10.8.0.1). That needs `listen` to take several addresses (LAN
+  + tunnel), each one firewalled to its own network.
 
 ## Testing in layers
 
-**1. Fixture library** (`tests/make-fixtures.sh`; generated, no real audio
-committed). Short sine-wave files covering the library contract:
+1. **Unit and API tests** (`cargo test`, done): fixture library (Picard and
+   lowercase tag keys, ReplayGain/R128 tags, multi-disc, non-ASCII, AAC/MP3,
+   duplicates, damaged tags, `.m4p`, PDF), conversion output (header gain 0,
+   tags kept, RG/R128 stripped), API responses, the real library scan.
+2. **Against both servers:** acceptance tests marked *core* (ours and
+   Navidrome must both pass) or *per extension*, so LocalBeat only relies on
+   what a server declares.
+3. **The installed service on the laptop:** after each `install.sh`, a quick
+   check from here and from the phone (ping, album list, ranged stream, wrong
+   login). Worth turning into a script (`server/dist/check.sh`).
+4. **System and network tests in a Fedora Server 44 VM** (libvirt on the
+   laptop, so the laptop's own firewall and network are left alone):
+   `host/setup.sh` + `install.sh` run twice with no changes the second time;
+   `sshd -T` shows no password logins; the music port is reachable through
+   the tunnel and not from the "WAN" side; UDP 51820 is silent to junk;
+   a removed person is cut off while the others keep working; after a reboot
+   everything comes back; with the music folder missing the service waits
+   rather than serving an empty library.
+5. **On the Mac** (by hand): pulled plug, full-library conversion with the
+   temperature watched, power cut during a push (filesystem and library
+   intact), LTE ↔ Wi-Fi roaming mid-song, the WireGuard app's "LocalBeat
+   only" split tunnel.
 
-- Picard-style *and* lowercase whipper/cyanrip tag keys
-- ReplayGain and R128 tags present (to prove they get stripped)
-- embedded cover plus `cover.jpg`
-- multi-disc album named `2.07. Artist - Title.flac`
-- Miscellaneous area: 128 kbps AAC `.m4a`, MP3, a fake `.m4p`, a PDF
-- one album present in both FLAC and Miscellaneous
-- non-ASCII artist names
-
-**2. Encoding tests** (laptop, no VM):
-
-- Opus header gain exactly 0 (`opusinfo`/`ffprobe`): the +99.6 dB bug can't
-  return
-- tags and cover come through; no REPLAYGAIN/R128 tags remain
-- about 160 kbps from FLAC; at most the source bitrate from lossy files
-- `.m4p` gets a clear error, not a crash
-
-**3. Service acceptance tests** (pytest + HTTP, service in a podman container):
-
-- catalogue contents; FLAC wins for duplicates
-- `Range:` requests return `206` with the right bytes; seeking works on cached
-  files
-- two simultaneous requests for the same song encode it once
-- cache stays under its size limit, evicts least recently used; deleting it
-  loses nothing
-- bad or revoked token refused
-
-**4. System and network tests** (libvirt Debian VM provisioned by the
-playbook, test-only keys):
-
-- `sshd -T` shows no password logins; unattended-upgrades enabled
-- music port reachable from a WireGuard peer (10.8.0.2), not from the LAN
-  address or the "WAN" side
-- from outside only UDP 51820 shows up, and it's silent (`nmap -sU`
-  open|filtered; junk packets get no reply)
-- a removed peer is cut off while the others stay connected
-- after a reboot everything comes back; with the disk missing the system
-  still boots and the service waits rather than serving an empty library
-
-**5. On the Pi** (manual checklist):
-
-- M0 benchmarks repeated with N simultaneous users
-- an hour of sustained encoding with the fan on, no throttling
-- power pulled during a push: filesystem and library intact
-- LTE ↔ Wi-Fi roaming mid-song
-- real phone through the WireGuard app's "LocalBeat only" split tunnel
-
-## Repo layout (proposed)
+## Repo layout
 
 ```
-ansible/      inventory (pi, test-vm), roles: base, nftables, wireguard, ddns, music
-scripts/      add-peer, remove-peer, ddns-update, bench-opus
-service/      only if we build our own API
-tests/        make-fixtures.sh, encode/, acceptance/, system/
-vm/           virt-install / cloud-init for the Debian test VM
-Makefile      fixtures, test, vm-up, provision-vm, provision-pi
+server/         the Rust server: src/, tests/, dist/ (service, install.sh)
+host/           to come: setup.sh (base system), add-person, ddns-update
+vm/             to come: the Fedora Server test VM (virt-install + kickstart)
+dev/navidrome/  the reference server on the laptop
+docs/           this plan, wireguard.md, capacity.md, brand/
 ```
 
-Secrets (WireGuard keys, IAM credentials, tokens) never go in the repo: the
-`.gitignore` covers keys; Ansible Vault or an untracked vars file holds the
-rest.
+Secrets (WireGuard keys, IAM credentials, passwords, tokens) never go in the
+repo: `.gitignore` covers keys and the server's config files.
