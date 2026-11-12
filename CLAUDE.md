@@ -21,19 +21,18 @@ here, update that note too (and the other way round).
 
 ## Decided so far (from the design note)
 
-- **Hardware update (user, 2026-11-11):** the server will now be a **Mac
-  Mini (2012)**, being upgraded to a 1 TB SSD. The Pi-specific notes below
-  (image, Raspberry Pi OS, Imager) need revisiting for it: likely a plain
-  64-bit Linux install (x86_64), same systemd service
-- **Hardware:** the user's spare Raspberry Pi 4 to start (Pi 5 or a mini PC
-  later if needed). Music on a USB 3 disk (not the SD card; powered enclosure
-  for a hard drive), wired Ethernet, heatsink/fan for sustained encoding.
-- **OS: Raspberry Pi OS Lite, 64-bit** (decided 2026-11-09): Debian 13 for the
-  Pi, no desktop; keeps rpi-eeprom firmware updates and `vcgencmd` (M0). Flash
-  with Raspberry Pi Imager, pre-setting hostname, user and SSH key (turn off
-  Imager's statistics if it offers them). Must be arm64. Then OpenSSH
-  (key-only, LAN), WireGuard, the dynamic-DNS updater, unattended upgrades;
-  nothing else.
+- **Hardware (user, 2026-11-11):** the server is a **Mac Mini (2012)**
+  (Intel x86_64), upgraded to a 1 TB SSD, music on the SSD under
+  `/srv/music`, wired Ethernet. Replaces the Raspberry Pi 4 plan (no Pi
+  image, Raspberry Pi OS or Imager any more). To check on it: encode speed
+  (replaces M0), power-on after a power cut, fan control (`mbpfan`), runs
+  headless.
+- **OS: Fedora Server 44** (decided 2026-11-11), the same release as the
+  laptop, so the laptop is a true rehearsal: the binary built here runs there
+  unchanged (same glibc) and opusenc/metaflac are the same packages. Cost: a
+  major upgrade (`dnf system-upgrade`) about once a year; `dnf-automatic` for
+  security updates. Then OpenSSH (key-only, LAN), WireGuard, the dynamic-DNS
+  updater; nothing else.
 - **Remote access: WireGuard, never open SSH.** UDP 51820 port-forwarded on
   the user's Fios router (public IPv4, 200/200 Mbps). Server tunnel address
   10.8.0.1/24; one peer (key) per phone; split tunnel on the phones
@@ -160,17 +159,27 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   recording (Vorbis `MUSICBRAINZ_TRACKID`)
 - Still to do: nice'd background
   conversion, our own OpenSubsonic extensions (e.g. "converted and seekable"),
-  revocable tokens and `add-person`, systemd unit / Windows service, LAN
+  revocable tokens and `add-person`, Windows service, LAN
   discovery, the admin page (see "Installing and onboarding")
 
 ## Installing and onboarding (decided 2026-11-09)
 
 **Runs as a normal background program, no containers** (user: "the less the
 better").
-- Pi / Linux: a **systemd service**, own `localbeat` user, settings
-  `/etc/localbeat/server.toml`, cache `/var/cache/localbeat`, logs in the
-  journal; sandboxed with systemd's own options (read-only system, no home
-  folders). Installed by the Ansible playbook, later a `.deb`
+- Linux (the Mac Mini, and the laptop as its rehearsal): a **systemd
+  service**, `server/dist/` (built 2026-11-11). `localbeat-server.service`:
+  own `localbeat` user (sysusers.d), binary `/usr/local/bin/localbeat-server`,
+  settings `/etc/localbeat/server.toml` (root:localbeat 640), cache
+  `/var/cache/localbeat`, logs `journalctl -u localbeat-server`; sandboxed
+  (read-only system, no home folders, no capabilities; `systemd-analyze
+  security` 1.5 OK), Nice=10 for the background conversion. `sudo
+  dist/install.sh [--config FILE] [--allow-read DIR]... [--seed-cache DIR]`
+  installs or updates it (rerun after every `cargo build --release`). On the
+  laptop: `--allow-read` the two `~/Music` folders (drop-in: ProtectHome=tmpfs
+  + BindReadOnlyPaths), `--seed-cache ~/.cache/localbeat-server` (cache files
+  are keyed by path inside the library, so they carry over). Same port 4534
+  as the dev config: run the service or a terminal server, not both. Later a
+  Fedora package (RPM)
 - Windows (desktop server): a **Windows service** (starts with Windows, no
   login needed) plus an installer; macOS later via launchd
 - So that it's truly one program everywhere (Windows especially), move the

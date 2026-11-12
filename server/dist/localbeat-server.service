@@ -1,0 +1,63 @@
+# LocalBeat server as a system service (Fedora laptop, the Mac Mini, any
+# systemd Linux). Installed by dist/install.sh; settings in
+# /etc/localbeat/server.toml, converted Opus in /var/cache/localbeat, logs in
+# the journal: journalctl -u localbeat-server -f
+#
+# Local changes go in a drop-in (systemctl edit localbeat-server), not here.
+# On the server, when it listens on the WireGuard address only, add:
+#   [Unit]
+#   After=wg-quick@wg0.service
+#   Requires=wg-quick@wg0.service
+
+[Unit]
+Description=LocalBeat music server
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=localbeat
+Group=localbeat
+ExecStart=/usr/local/bin/localbeat-server /etc/localbeat/server.toml
+Environment=RUST_LOG=info,lofty=error
+Restart=on-failure
+RestartSec=5
+
+# /var/cache/localbeat, owned by the localbeat user, made by systemd.
+CacheDirectory=localbeat
+UMask=0027
+
+# Background conversion is the only heavy work: keep it behind everything else.
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+# Sandbox: the whole system read-only (the music too), no home folders, no
+# devices, no privileges. Writable: the cache directory only.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

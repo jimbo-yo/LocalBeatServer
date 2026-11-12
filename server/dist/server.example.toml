@@ -1,0 +1,26 @@
+# LocalBeat server settings for the system service: /etc/localbeat/server.toml
+# (root:localbeat, mode 640: it holds passwords). After editing:
+#   sudo systemctl restart localbeat-server
+
+# Where to listen. On the server, the WireGuard address only
+# ("10.8.0.1:4533"), so nothing is reachable from the internet or the LAN.
+# On the laptop, loopback (the phone reaches it through adb reverse).
+listen = "127.0.0.1:4534"
+
+# Music folders, read only. On the server: /srv/music. Folders under /home
+# need install.sh --allow-read DIR (the service can't see home folders).
+libraries = ["/srv/music/FLAC", "/srv/music/Miscellaneous"]
+
+# Converted Opus copies: the service's own cache directory. Disposable.
+cache = "/var/cache/localbeat"
+
+# Cores for background conversion (default: all but one).
+# workers = 1
+
+# How often to look for new or changed files, in minutes.
+rescan_minutes = 10
+
+# One per person.
+[[user]]
+name = "jim"
+password = "change me"
