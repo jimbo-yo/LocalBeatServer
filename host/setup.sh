@@ -7,7 +7,8 @@
 # right yet. What it does:
 #   - disk: system volume to 100 GB, an 800 GB "music" volume at /srv/music
 #   - packages the server needs (opus-tools, flac, wireguard-tools, ...)
-#   - SSH: keys only, no root login; firewall: SSH from the home network only
+#   - SSH: keys only, no root login; firewall: SSH and the music port (4533)
+#     from the home network only
 #   - automatic security updates (dnf5-automatic), reboot when needed
 #   - power on again after a power cut (the Mac's chipset setting)
 #   - switches off what a headless music server doesn't need (Cockpit,
@@ -18,6 +19,7 @@ VG=fedora
 ROOT_SIZE_GB=100
 MUSIC_SIZE_GB=800
 MUSIC=/srv/music
+MUSIC_PORT=4533          # the LocalBeat server (server.toml "listen")
 OWNER=${SUDO_USER:-musicuser}   # owns the music (pushes from the laptop log in as them)
 
 step() { printf '\n==> %s\n' "$*"; }
@@ -114,6 +116,18 @@ if [[ $changed == yes ]]; then
     did "zone $zone: SSH from $lan only, Cockpit closed"
 else
     ok "zone $zone: SSH from $lan only"
+fi
+
+step "Firewall: the music port from the home network only"
+# Until WireGuard: phones at home reach the server on the LAN. Later the
+# tunnel gets it too, and the LAN keeps it for discovery at home.
+rule="rule family=\"ipv4\" source address=\"$lan\" port port=\"$MUSIC_PORT\" protocol=\"tcp\" accept"
+if ! firewall-cmd --permanent --zone="$zone" --query-rich-rule="$rule" &>/dev/null; then
+    firewall-cmd --permanent --zone="$zone" --add-rich-rule="$rule" >/dev/null
+    firewall-cmd --reload >/dev/null
+    did "TCP $MUSIC_PORT from $lan"
+else
+    ok "TCP $MUSIC_PORT from $lan"
 fi
 
 step "Automatic security updates"
