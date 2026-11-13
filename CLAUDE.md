@@ -44,8 +44,9 @@ here, update that note too (and the other way round).
   clear); Cockpit, Bluetooth, ModemManager, VM guest tools, iSCSI, multipath
   switched off; `localbeat-server` drop-in RequiresMountsFor=/srv/music.
   mbpfan isn't packaged for Fedora 45: the SMC runs the fan by itself.
-  **Fan read 0 RPM** (target 1800) after the SSD swap: check before heavy
-  conversion runs
+  Fan: read 0 RPM after the SSD swap (cable); fixed 2026-11-13, ~1800 RPM
+  at idle, CPU 47 °C idle (`sensors`; fan in
+  /sys/devices/platform/applesmc.768/hwmon/hwmon*/fan1_input)
 - **Remote access: WireGuard, never open SSH.** UDP 51820 port-forwarded on
   the user's Fios router (public IPv4, 200/200 Mbps). Server tunnel address
   10.8.0.1/24; one peer (key) per phone; split tunnel on the phones
