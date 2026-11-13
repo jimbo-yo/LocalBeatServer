@@ -43,7 +43,13 @@ here, update that note too (and the other way round).
   a power cut (`power-on-after-power-cut.service`: HM77 register 0xa4 bit 0
   clear); Cockpit, Bluetooth, ModemManager, VM guest tools, iSCSI, multipath
   switched off; `localbeat-server` drop-in RequiresMountsFor=/srv/music.
-  mbpfan isn't packaged for Fedora 45: the SMC runs the fan by itself.
+  Fan control: **`host/macfan`** + `macfan.service` (installed by setup.sh).
+  Under Linux the SMC keeps the fan at 1800 RPM however hot the CPU gets
+  (85-90 °C under full conversion load), and mbpfan left Fedora after 42; it
+  does honour a raised `fan1_min`. macfan raises it with the CPU package
+  temperature: 1800 RPM up to 55 °C, linear to 5500 at 80 °C, down only 400
+  RPM at a time; back to 1800 on stop. With it the full conversion holds
+  ~79 °C at ~5000 RPM.
   Fan: read 0 RPM after the SSD swap (cable); fixed 2026-11-13, ~1800 RPM
   at idle, CPU 47 °C idle (`sensors`; fan in
   /sys/devices/platform/applesmc.768/hwmon/hwmon*/fan1_input)
@@ -257,7 +263,8 @@ server in (copy library + Opus cache, measure encode speed), WireGuard +
 - How LocalBeat authenticates (beyond the WireGuard key): Subsonic token
   auth is md5(password + salt); OK inside WireGuard? API keys?
 - Backups of the library disk.
-- Encode speed on the Mac Mini (measured by its first conversion run).
+- Encode speed on the Mac Mini: ~77 songs/min with 7 workers (first full
+  conversion, 2026-11-13); try workers = 4 (physical cores) for heat.
 - `listen` on several addresses: LAN (for mDNS discovery at home) and the
   tunnel (10.8.0.1), each firewalled to its own network.
 - LocalBeat login/token: what the `localbeat://connect` link carries, and

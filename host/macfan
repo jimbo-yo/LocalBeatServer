@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# macfan: fan control for the Mac Mini on Linux (what mbpfan did; mbpfan
+# left Fedora after 42). Under Linux the Mac's SMC keeps the fan at its
+# minimum (1800 RPM) however hot the CPU gets, but it honours a raised
+# minimum (applesmc's fanN_min). So: raise the minimum with the CPU package
+# temperature, linearly from MIN_RPM at LOW_C to the fan's maximum at HIGH_C.
+# Up at once, down only when it's STEP_DOWN RPM lower (no hunting). On stop,
+# the minimum goes back to MIN_RPM and the SMC is in charge again.
+#
+# Runs as root from macfan.service (host/setup.sh installs both). Settings
+# by environment (systemctl edit macfan): LOW_C HIGH_C MIN_RPM INTERVAL
+# STEP_DOWN; SMC_DIR and TEMP_FILE for testing with fake files.
+set -euo pipefail
+
+LOW_C=${LOW_C:-55}
+HIGH_C=${HIGH_C:-80}
+MIN_RPM=${MIN_RPM:-1800}
+INTERVAL=${INTERVAL:-2}
+STEP_DOWN=${STEP_DOWN:-400}
+
+die() { echo "macfan: $*" >&2; exit 1; }
+
+smc=${SMC_DIR:-}
+if [[ -z $smc ]]; then
+    for d in /sys/devices/platform/applesmc.768/hwmon/hwmon*; do smc=$d; done
+fi
+[[ -r $smc/fan1_max ]] || die "no Apple SMC fan found (applesmc driver loaded?)"
+
+temp_file=${TEMP_FILE:-}
+if [[ -z $temp_file ]]; then
+    for d in /sys/class/hwmon/hwmon*; do
+        [[ $(<"$d/name") == coretemp ]] || continue
+        for label in "$d"/temp*_label; do
+            [[ $(<"$label") == "Package id 0" ]] && temp_file=${label%_label}_input
+        done
+    done
+fi
+[[ -r $temp_file ]] || die "no CPU package temperature found (coretemp driver loaded?)"
+
+max_rpm=$(<"$smc/fan1_max")
+fans=("$smc"/fan*_min)
+((LOW_C < HIGH_C && MIN_RPM < max_rpm)) || die "bad settings: LOW_C=$LOW_C HIGH_C=$HIGH_C MIN_RPM=$MIN_RPM max=$max_rpm"
+
+set_fans() { for f in "${fans[@]}"; do echo "$1" >"$f"; done; }
+trap 'set_fans "$MIN_RPM"; echo "macfan: stopped, fan back to the SMC (min $MIN_RPM RPM)"; exit 0' TERM INT
+
+echo "macfan: ${#fans[@]} fan(s), $MIN_RPM RPM up to ${LOW_C} °C, rising to $max_rpm RPM at ${HIGH_C} °C ($temp_file)"
+current=-1
+while :; do
+    t=$(($(<"$temp_file") / 1000))
+    if ((t <= LOW_C)); then
+        want=$MIN_RPM
+    elif ((t >= HIGH_C)); then
+        want=$max_rpm
+    else
+        want=$((MIN_RPM + (max_rpm - MIN_RPM) * (t - LOW_C) / (HIGH_C - LOW_C)))
+    fi
+    if ((current < 0 || want > current || want <= current - STEP_DOWN || (want == MIN_RPM && current != MIN_RPM && t <= LOW_C))); then
+        set_fans "$want"
+        current=$want
+    fi
+    sleep "$INTERVAL" &
+    wait $!
+done

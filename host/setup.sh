@@ -11,6 +11,8 @@
 #     from the home network only
 #   - automatic security updates (dnf5-automatic), reboot when needed
 #   - power on again after a power cut (the Mac's chipset setting)
+#   - fan control (macfan, next to this script): the fan follows the CPU
+#     temperature (the SMC alone keeps it at its minimum under Linux)
 #   - switches off what a headless music server doesn't need (Cockpit,
 #     Bluetooth, modems, VM guest tools, iSCSI); nothing is uninstalled
 set -euo pipefail
@@ -21,6 +23,7 @@ MUSIC_SIZE_GB=800
 MUSIC=/srv/music
 MUSIC_PORT=4533          # the LocalBeat server (server.toml "listen")
 OWNER=${SUDO_USER:-musicuser}   # owns the music (pushes from the laptop log in as them)
+HERE=$(cd "$(dirname "$0")" && pwd)   # macfan comes from here
 
 step() { printf '\n==> %s\n' "$*"; }
 ok() { printf '    ok: %s\n' "$*"; }
@@ -184,6 +187,56 @@ EOF
     fi
 else
     echo "    skipped: not the Mac Mini's HM77 chipset ($(lspci -n -s 00:1f.0))"
+fi
+
+step "Fan control"
+if [[ -d /sys/devices/platform/applesmc.768 ]]; then
+    [[ -f $HERE/macfan ]] || { echo "macfan not found next to setup.sh" >&2; exit 1; }
+    restart=no
+    if ! cmp -s "$HERE/macfan" /usr/local/sbin/macfan; then
+        install -m755 "$HERE/macfan" /usr/local/sbin/macfan
+        restorecon /usr/local/sbin/macfan 2>/dev/null || true
+        restart=yes
+        did "/usr/local/sbin/macfan installed"
+    fi
+    unit=/etc/systemd/system/macfan.service
+    read -r -d '' want_unit <<'EOF' || true
+[Unit]
+Description=Mac Mini fan control (the fan follows the CPU temperature)
+ConditionPathExists=/sys/devices/platform/applesmc.768
+
+[Service]
+ExecStart=/usr/local/sbin/macfan
+Restart=always
+RestartSec=5
+# Writes only the SMC's fan settings in /sys; nothing else.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    if [[ ! -f $unit || $(cat "$unit") != "$want_unit" ]]; then
+        printf '%s\n' "$want_unit" >"$unit"
+        systemctl daemon-reload
+        restart=yes
+        did "macfan.service written"
+    fi
+    systemctl enable --quiet macfan.service
+    if [[ $restart == yes ]] || ! systemctl is-active --quiet macfan.service; then
+        systemctl restart macfan.service
+    fi
+    sleep 3
+    if systemctl is-active --quiet macfan.service; then
+        ok "macfan running: fan at $(cat /sys/devices/platform/applesmc.768/hwmon/hwmon*/fan1_input) RPM (journalctl -u macfan)"
+    else
+        echo "    FAILED: macfan.service isn't running: journalctl -u macfan" >&2
+    fi
+else
+    echo "    skipped: no Apple SMC (not a Mac)"
 fi
 
 step "The music service waits for the music volume"
