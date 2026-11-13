@@ -27,12 +27,25 @@ here, update that note too (and the other way round).
   image, Raspberry Pi OS or Imager any more). To check on it: encode speed
   (replaces M0), power-on after a power cut, fan control (`mbpfan`), runs
   headless.
-- **OS: Fedora Server 44** (decided 2026-11-11), the same release as the
-  laptop, so the laptop is a true rehearsal: the binary built here runs there
-  unchanged (same glibc) and opusenc/metaflac are the same packages. Cost: a
-  major upgrade (`dnf system-upgrade`) about once a year; `dnf-automatic` for
-  security updates. Then OpenSSH (key-only, LAN), WireGuard, the dynamic-DNS
-  updater; nothing else.
+- **OS: Fedora Server 45** (installed 2026-11-13; the laptop is still on
+  44 and will follow: a binary built on 44 runs on 45, not the other way
+  round, so build on the laptop until it upgrades). `dnf5-automatic`:
+  security updates daily, reboot when needed. Then OpenSSH (key-only, LAN),
+  WireGuard, the dynamic-DNS updater; nothing else.
+- **The Mac Mini as set up (2026-11-13):** Macmini6,2, i7-3615QM (4 cores, 8
+  threads), 8 GB, Samsung 850 Pro 1 TB; host `LocalBeatServer`,
+  192.168.1.10 (wired), user `musicuser` (sudo asks for a password: the user
+  runs root steps, e.g. `ssh -t musicuser@192.168.1.10 sudo
+  ./localbeat/setup.sh`). Base system by **`host/setup.sh`** (idempotent):
+  LVM root 100 GB, `fedora/music` 800 GB XFS at `/srv/music` (nofail, owned
+  by musicuser), ~51 GB unallocated; SSH keys only, no root; firewalld zone
+  FedoraServer: SSH from 192.168.1.0/24 only, Cockpit closed; power on after
+  a power cut (`power-on-after-power-cut.service`: HM77 register 0xa4 bit 0
+  clear); Cockpit, Bluetooth, ModemManager, VM guest tools, iSCSI, multipath
+  switched off; `localbeat-server` drop-in RequiresMountsFor=/srv/music.
+  mbpfan isn't packaged for Fedora 45: the SMC runs the fan by itself.
+  **Fan read 0 RPM** (target 1800) after the SSD swap: check before heavy
+  conversion runs
 - **Remote access: WireGuard, never open SSH.** UDP 51820 port-forwarded on
   the user's Fios router (public IPv4, 200/200 Mbps). Server tunnel address
   10.8.0.1/24; one peer (key) per phone; split tunnel on the phones

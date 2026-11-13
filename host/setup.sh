@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# Base system for the LocalBeat server: the 2012 Mac Mini on Fedora Server.
+#
+#   sudo ./setup.sh
+#
+# Safe to run again: every step checks first and only changes what isn't
+# right yet. What it does:
+#   - disk: system volume to 100 GB, an 800 GB "music" volume at /srv/music
+#   - packages the server needs (opus-tools, flac, wireguard-tools, ...)
+#   - SSH: keys only, no root login; firewall: SSH from the home network only
+#   - automatic security updates (dnf5-automatic), reboot when needed
+#   - power on again after a power cut (the Mac's chipset setting)
+#   - switches off what a headless music server doesn't need (Cockpit,
+#     Bluetooth, modems, VM guest tools, iSCSI); nothing is uninstalled
+set -euo pipefail
+
+VG=fedora
+ROOT_SIZE_GB=100
+MUSIC_SIZE_GB=800
+MUSIC=/srv/music
+OWNER=${SUDO_USER:-musicuser}   # owns the music (pushes from the laptop log in as them)
+
+step() { printf '\n==> %s\n' "$*"; }
+ok() { printf '    ok: %s\n' "$*"; }
+did() { printf '    changed: %s\n' "$*"; }
+
+[[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
+
+step "Disk"
+root_gb=$(lvs --noheadings --units g --nosuffix -o lv_size "$VG/root" | awk '{printf "%d", $1}')
+if ((root_gb < ROOT_SIZE_GB)); then
+    lvextend -r -L "${ROOT_SIZE_GB}G" "$VG/root"
+    did "system volume ${root_gb} GB -> ${ROOT_SIZE_GB} GB"
+else
+    ok "system volume ${root_gb} GB"
+fi
+if ! lvs "$VG/music" &>/dev/null; then
+    lvcreate -y -n music -L "${MUSIC_SIZE_GB}G" "$VG"
+    mkfs.xfs -L music "/dev/$VG/music"
+    did "music volume ${MUSIC_SIZE_GB} GB created"
+else
+    ok "music volume exists"
+fi
+uuid=$(blkid -s UUID -o value "/dev/$VG/music")
+if ! grep -q "$uuid" /etc/fstab; then
+    # nofail: a broken music volume must not stop the Mac from booting.
+    echo "UUID=$uuid $MUSIC xfs defaults,nofail 0 0" >>/etc/fstab
+    systemctl daemon-reload
+    did "$MUSIC added to /etc/fstab"
+fi
+mkdir -p "$MUSIC"
+if ! mountpoint -q "$MUSIC"; then
+    mount "$MUSIC"
+    did "$MUSIC mounted"
+fi
+if [[ $(stat -c %U "$MUSIC") != "$OWNER" ]]; then
+    chown "$OWNER:$OWNER" "$MUSIC"
+    chmod 755 "$MUSIC"
+    did "$MUSIC owned by $OWNER"
+fi
+ok "$(df -h --output=size,avail "$MUSIC" | tail -1 | awk '{print $1 " music volume, " $2 " free"}')"
+vgs --noheadings --units g -o vg_free "$VG" | awk '{print "    unallocated, for growing either volume later: " $1}'
+
+step "Packages"
+want=(opus-tools flac wireguard-tools qrencode rsync dnf5-plugin-automatic lm_sensors pciutils)
+missing=()
+for p in "${want[@]}"; do rpm -q "$p" &>/dev/null || missing+=("$p"); done
+if ((${#missing[@]})); then
+    dnf -y install "${missing[@]}"
+    did "installed ${missing[*]}"
+else
+    ok "all installed"
+fi
+
+step "SSH: keys only"
+keys=$(getent passwd "$OWNER" | cut -d: -f6)/.ssh/authorized_keys
+[[ -s $keys ]] || { echo "no SSH key in $keys: refusing to turn off passwords" >&2; exit 1; }
+conf=/etc/ssh/sshd_config.d/10-localbeat.conf
+read -r -d '' want_conf <<'EOF' || true
+# LocalBeat server (host/setup.sh): key logins only. Sorted before Fedora's
+# own drop-ins, and sshd takes the first value it reads.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+EOF
+if [[ ! -f $conf || $(cat "$conf") != "$want_conf" ]]; then
+    printf '%s\n' "$want_conf" >"$conf"
+    sshd -t
+    systemctl reload sshd
+    did "passwords and root login off"
+else
+    ok "keys only"
+fi
+
+step "Firewall: SSH from the home network only"
+iface=$(ip route show default | awk '{print $5; exit}')
+lan=$(ip -o -4 route show dev "$iface" scope link | awk '{print $1; exit}')
+[[ $lan =~ ^(10|172|192\.168)\. ]] || { echo "home network not found (got '$lan')" >&2; exit 1; }
+zone=$(firewall-cmd --get-default-zone)
+changed=no
+for svc in ssh cockpit; do
+    if firewall-cmd --permanent --zone="$zone" --query-service="$svc" &>/dev/null; then
+        firewall-cmd --permanent --zone="$zone" --remove-service="$svc" >/dev/null
+        changed=yes
+    fi
+done
+rule="rule family=\"ipv4\" source address=\"$lan\" service name=\"ssh\" accept"
+if ! firewall-cmd --permanent --zone="$zone" --query-rich-rule="$rule" &>/dev/null; then
+    firewall-cmd --permanent --zone="$zone" --add-rich-rule="$rule" >/dev/null
+    changed=yes
+fi
+if [[ $changed == yes ]]; then
+    firewall-cmd --reload >/dev/null   # established connections (this one) stay up
+    did "zone $zone: SSH from $lan only, Cockpit closed"
+else
+    ok "zone $zone: SSH from $lan only"
+fi
+
+step "Automatic security updates"
+read -r -d '' want_auto <<'EOF' || true
+# LocalBeat server (host/setup.sh): apply security updates daily, and reboot
+# (5 minutes' warning) when one needs it, e.g. a new kernel.
+[commands]
+upgrade_type = security
+apply_updates = yes
+reboot = when-needed
+reboot_command = "shutdown -r +5 'Rebooting after security updates'"
+
+[emitters]
+emit_via = stdio
+EOF
+if [[ ! -f /etc/dnf/automatic.conf || $(cat /etc/dnf/automatic.conf) != "$want_auto" ]]; then
+    printf '%s\n' "$want_auto" >/etc/dnf/automatic.conf
+    did "/etc/dnf/automatic.conf written"
+fi
+if ! systemctl is-enabled --quiet dnf5-automatic.timer; then
+    systemctl enable --now dnf5-automatic.timer
+    did "dnf5-automatic.timer on"
+else
+    ok "dnf5-automatic.timer on"
+fi
+
+step "Power on after a power cut"
+# Intel 7-series chipset (HM77 here): register 0xa4 bit 0 (AFTERG3_EN) set
+# means "stay off after power loss"; 0 means power on. macOS's setting is lost
+# on Linux, so write it at every boot.
+if [[ $(lspci -n -s 00:1f.0 | awk '{print $3}') == 8086:1e57 ]]; then
+    unit=/etc/systemd/system/power-on-after-power-cut.service
+    if [[ ! -f $unit ]]; then
+        cat >"$unit" <<'EOF'
+[Unit]
+Description=Power on again after a power cut (Mac Mini, Intel HM77 chipset)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/setpci -s 00:1f.0 0xa4.b=0
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        did "unit written"
+    fi
+    systemctl enable --now power-on-after-power-cut.service &>/dev/null
+    # Only bit 0 matters; other bits (e.g. 0x08) are unrelated chipset settings.
+    if (( (0x$(setpci -s 00:1f.0 0xa4.b) & 1) == 0 )); then
+        ok "powers on after a power cut (register 0xa4 bit 0 clear)"
+    else
+        echo "    FAILED: register 0xa4 bit 0 still set: the Mac will stay off after a power cut" >&2
+    fi
+else
+    echo "    skipped: not the Mac Mini's HM77 chipset ($(lspci -n -s 00:1f.0))"
+fi
+
+step "The music service waits for the music volume"
+dropin=/etc/systemd/system/localbeat-server.service.d/music-volume.conf
+if [[ ! -f $dropin ]]; then
+    mkdir -p "$(dirname "$dropin")"
+    printf '[Unit]\nRequiresMountsFor=%s\n' "$MUSIC" >"$dropin"
+    systemctl daemon-reload
+    did "drop-in written (for when the server is installed)"
+else
+    ok "drop-in present"
+fi
+
+step "Switch off what a headless music server doesn't need"
+off=(cockpit.socket bluetooth.service ModemManager.service qemu-guest-agent.service
+     vmtoolsd.service vgauthd.service iscsi-onboot.service iscsi-starter.service
+     iscsid.socket iscsiuio.socket multipathd.service)
+for u in "${off[@]}"; do
+    if systemctl is-enabled --quiet "$u" 2>/dev/null; then
+        systemctl disable --now "$u" &>/dev/null
+        did "$u off"
+    fi
+done
+ok "done"
+
+printf '\nAll set. Running it again changes nothing.\n'
