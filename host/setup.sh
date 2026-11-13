@@ -11,6 +11,8 @@
 #     from the home network only
 #   - automatic security updates (dnf5-automatic), reboot when needed
 #   - power on again after a power cut (the Mac's chipset setting)
+#   - WireGuard (wg0, 10.8.0.1, UDP 51820) and localbeat-people, which adds
+#     and removes phones
 #   - fan control (macfan, next to this script): the fan follows the CPU
 #     temperature (the SMC alone keeps it at its minimum under Linux)
 #   - switches off what a headless music server doesn't need (Cockpit,
@@ -22,8 +24,10 @@ ROOT_SIZE_GB=100
 MUSIC_SIZE_GB=800
 MUSIC=/srv/music
 MUSIC_PORT=4533          # the LocalBeat server (server.toml "listen")
+WG_SERVER_IP=10.8.0.1    # the Mac in the tunnel; phones get 10.8.0.2, .3, ...
+WG_PORT=51820            # forwarded by the router
 OWNER=${SUDO_USER:-musicuser}   # owns the music (pushes from the laptop log in as them)
-HERE=$(cd "$(dirname "$0")" && pwd)   # macfan comes from here
+HERE=$(cd "$(dirname "$0")" && pwd)   # macfan and localbeat-people come from here
 
 step() { printf '\n==> %s\n' "$*"; }
 ok() { printf '    ok: %s\n' "$*"; }
@@ -131,6 +135,54 @@ if ! firewall-cmd --permanent --zone="$zone" --query-rich-rule="$rule" &>/dev/nu
     did "TCP $MUSIC_PORT from $lan"
 else
     ok "TCP $MUSIC_PORT from $lan"
+fi
+
+step "WireGuard: phones reach the server from anywhere"
+# The Mac's key is made here and never leaves it. Phones are added with
+# localbeat-people (installed next to it). UDP 51820 is open to everyone
+# (the router forwards it; WireGuard ignores anything without a key); the
+# music port is open to the tunnel's addresses, nothing else is.
+conf=/etc/wireguard/wg0.conf
+if [[ ! -f $conf ]]; then
+    install -d -m700 /etc/wireguard
+    (umask 077; printf '[Interface]\nAddress = %s/24\nListenPort = %s\nPrivateKey = %s\n' \
+        "$WG_SERVER_IP" "$WG_PORT" "$(wg genkey)" >"$conf")
+    did "$conf made (new key for the Mac)"
+else
+    ok "$conf exists"
+fi
+if ! systemctl is-enabled --quiet wg-quick@wg0; then
+    systemctl enable --now wg-quick@wg0
+    did "wg-quick@wg0 on"
+elif ! systemctl is-active --quiet wg-quick@wg0; then
+    systemctl start wg-quick@wg0
+    did "wg-quick@wg0 started"
+else
+    ok "wg0 up, public key $(wg show wg0 public-key)"
+fi
+changed=no
+if ! firewall-cmd --permanent --zone="$zone" --query-port="$WG_PORT/udp" &>/dev/null; then
+    firewall-cmd --permanent --zone="$zone" --add-port="$WG_PORT/udp" >/dev/null
+    changed=yes
+fi
+rule="rule family=\"ipv4\" source address=\"${WG_SERVER_IP%.*}.0/24\" port port=\"$MUSIC_PORT\" protocol=\"tcp\" accept"
+if ! firewall-cmd --permanent --zone="$zone" --query-rich-rule="$rule" &>/dev/null; then
+    firewall-cmd --permanent --zone="$zone" --add-rich-rule="$rule" >/dev/null
+    changed=yes
+fi
+if [[ $changed == yes ]]; then
+    firewall-cmd --reload >/dev/null
+    did "UDP $WG_PORT open; TCP $MUSIC_PORT from the tunnel"
+else
+    ok "UDP $WG_PORT open; TCP $MUSIC_PORT from the tunnel"
+fi
+[[ -f $HERE/localbeat-people ]] || { echo "localbeat-people not found next to setup.sh" >&2; exit 1; }
+if ! cmp -s "$HERE/localbeat-people" /usr/local/sbin/localbeat-people; then
+    install -m755 "$HERE/localbeat-people" /usr/local/sbin/localbeat-people
+    restorecon /usr/local/sbin/localbeat-people 2>/dev/null || true
+    did "localbeat-people installed (sudo localbeat-people add NAME)"
+else
+    ok "localbeat-people installed"
 fi
 
 step "Automatic security updates"

@@ -4,10 +4,8 @@
 # the journal: journalctl -u localbeat-server -f
 #
 # Local changes go in a drop-in (systemctl edit localbeat-server), not here.
-# On the server, when it listens on the WireGuard address only, add:
-#   [Unit]
-#   After=wg-quick@wg0.service
-#   Requires=wg-quick@wg0.service
+# On the Mac it listens on all addresses (0.0.0.0:4533) and the firewall
+# decides who gets in, so it doesn't wait for WireGuard.
 
 [Unit]
 Description=LocalBeat music server

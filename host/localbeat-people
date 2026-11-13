@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# The people who can reach the LocalBeat server from outside: one WireGuard
+# peer (key pair) per phone. Installed by host/setup.sh as
+# /usr/local/sbin/localbeat-people.
+#
+#   sudo localbeat-people add NAME [--endpoint HOST]
+#   sudo localbeat-people remove NAME
+#   sudo localbeat-people list
+#
+# add: makes the phone's keys, adds its peer to wg0 (without dropping the
+# others) and shows the phone's WireGuard config as a QR code: in the
+# WireGuard app, + -> Scan from QR code. The QR holds the phone's private
+# key: scan it on the spot, never photograph or send it. It is never written
+# to disk; lost or leaked, remove the person and add them again.
+#
+# The phone reaches only the music server (AllowedIPs 10.8.0.1/32) and
+# always starts the conversation (no keepalive: an idle tunnel costs nothing).
+# Endpoint: the address phones dial, the home's public IP or (later) its
+# Route 53 name; asked on first use, kept in /etc/localbeat/wireguard-endpoint.
+#
+# For tests: WG_CONF, ENDPOINT_FILE, NO_SYNC=1 (don't touch wg0) and
+# PRINT_CONFIG=1 (the phone config as text, not a QR code).
+set -euo pipefail
+
+WG_CONF=${WG_CONF:-/etc/wireguard/wg0.conf}
+ENDPOINT_FILE=${ENDPOINT_FILE:-/etc/localbeat/wireguard-endpoint}
+SERVER_IP=10.8.0.1
+NET=10.8.0
+PORT=51820
+MUSIC_PORT=4533
+
+die() { echo "localbeat-people: $*" >&2; exit 1; }
+usage() { sed -n '6,8p' "$0" | sed 's/^# *//'; exit 2; }
+
+[[ $EUID -eq 0 || -n ${NO_SYNC:-} ]] || die "run with sudo"
+[[ -f $WG_CONF ]] || die "$WG_CONF not found: run host/setup.sh first"
+umask 077
+
+sync_wg() {
+    [[ -n ${NO_SYNC:-} ]] && return
+    if ip link show wg0 &>/dev/null; then
+        wg syncconf wg0 <(wg-quick strip wg0)
+    fi
+}
+
+# "# person: NAME" comment lines mark each [Peer] block.
+has_person() { grep -qx "# person: $1" "$WG_CONF"; }
+
+cmd_list() {
+    local now handshakes
+    now=$(date +%s)
+    handshakes=""
+    [[ -z ${NO_SYNC:-} ]] && handshakes=$(wg show wg0 latest-handshakes 2>/dev/null || true)
+    awk '/^# person: /{name=$3} /^PublicKey/{key=$3} /^AllowedIPs/{print name, $3, key}' \
+        <(sed 's/ *= */ = /' "$WG_CONF") |
+    while read -r name ip key; do
+        seen=$(awk -v k="$key" '$1==k{print $2}' <<<"$handshakes")
+        if [[ -z $seen || $seen == 0 ]]; then
+            seen="never connected"
+        else
+            seen="last seen $(((now - seen) / 60)) min ago"
+        fi
+        printf '%-16s %-14s %s\n' "$name" "${ip%/32}" "$seen"
+    done
+}
+
+cmd_add() {
+    local name=$1 endpoint=${2:-}
+    [[ $name =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "name: lowercase letters, digits and -, e.g. my-phone"
+    has_person "$name" && die "$name is already there (remove them first to make new keys)"
+
+    if [[ -n $endpoint ]]; then
+        mkdir -p "$(dirname "$ENDPOINT_FILE")"
+        echo "$endpoint" >"$ENDPOINT_FILE"
+    fi
+    [[ -s $ENDPOINT_FILE ]] || die "no endpoint yet: add --endpoint HOST (the home's public IP or DNS name)"
+    endpoint=$(<"$ENDPOINT_FILE")
+
+    local used n ip=""
+    used=$(grep -oE "^AllowedIPs *= *$NET\.[0-9]+" "$WG_CONF" | grep -oE '[0-9]+$' || true)
+    for ((n = 2; n < 255; n++)); do
+        grep -qx "$n" <<<"$used" || { ip="$NET.$n"; break; }
+    done
+    [[ -n $ip ]] || die "no free tunnel address left"
+
+    local priv pub psk server_pub
+    priv=$(wg genkey)
+    pub=$(wg pubkey <<<"$priv")
+    psk=$(wg genpsk)
+    server_pub=$(grep -E '^PrivateKey' "$WG_CONF" | head -1 | sed 's/^PrivateKey *= *//' | wg pubkey)
+
+    printf '\n# person: %s\n# added %s\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\n' \
+        "$name" "$(date +%F)" "$pub" "$psk" "$ip" >>"$WG_CONF"
+    sync_wg
+
+    local conf
+    conf=$(printf '[Interface]\nAddress = %s/32\nPrivateKey = %s\n\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nEndpoint = %s:%s\nAllowedIPs = %s/32\n' \
+        "$ip" "$priv" "$server_pub" "$psk" "$endpoint" "$PORT" "$SERVER_IP")
+    if [[ -n ${PRINT_CONFIG:-} ]]; then
+        printf '%s\n' "$conf"
+    else
+        echo
+        echo "Added $name at $ip. In the WireGuard app: + -> Scan from QR code."
+        echo "This QR holds $name's private key: scan it now, don't photograph or send it."
+        echo
+        qrencode -t ansiutf8 <<<"$conf"
+        echo
+        echo "Then in the app: name the tunnel, Edit -> Applications: include LocalBeat only;"
+        echo "Android Settings -> Network -> VPN -> the tunnel: Always-on VPN."
+        echo "LocalBeat's server address: http://$SERVER_IP:$MUSIC_PORT"
+    fi
+}
+
+cmd_remove() {
+    local name=$1
+    has_person "$name" || die "no one called $name (see: localbeat-people list)"
+    local tmp
+    tmp=$(mktemp "$WG_CONF.XXXXXX")
+    # Drop from "# person: NAME" up to the next person (or the end), along
+    # with the blank line before it.
+    awk -v who="# person: $name" '
+        $0 == who {skip = 1; next}
+        /^# person: / {skip = 0; blank = 1}
+        skip {next}
+        $0 == "" {blank = 1; next}
+        {if (blank) print ""; blank = 0; print}' "$WG_CONF" >"$tmp"
+    chmod 600 "$tmp"
+    mv "$tmp" "$WG_CONF"
+    sync_wg
+    echo "Removed $name: their phone can no longer connect."
+}
+
+case ${1:-} in
+    add)
+        [[ $# -ge 2 ]] || usage
+        name=$2; shift 2
+        endpoint=""
+        while (($#)); do
+            case $1 in
+                --endpoint) endpoint=${2:?--endpoint HOST}; shift 2 ;;
+                *) usage ;;
+            esac
+        done
+        cmd_add "$name" "$endpoint"
+        ;;
+    remove) [[ $# -eq 2 ]] || usage; cmd_remove "$2" ;;
+    list) cmd_list ;;
+    *) usage ;;
+esac

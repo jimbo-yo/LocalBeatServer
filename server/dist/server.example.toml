@@ -2,9 +2,10 @@
 # (root:localbeat, mode 640: it holds passwords). After editing:
 #   sudo systemctl restart localbeat-server
 
-# Where to listen. On the server, the WireGuard address only
-# ("10.8.0.1:4533"), so nothing is reachable from the internet or the LAN.
-# On the laptop, loopback (the phone reaches it through adb reverse).
+# Where to listen. On the Mac: all addresses ("0.0.0.0:4533"), with the
+# firewall letting 4533 in from the home network and the WireGuard tunnel
+# only (host/setup.sh); the router forwards WireGuard's UDP port, never this
+# one. On the laptop: loopback (the phone reaches it through adb reverse).
 listen = "127.0.0.1:4534"
 
 # Music folders, read only. On the server: /srv/music. Folders under /home
