@@ -32,13 +32,13 @@ there are ever several servers to manage.
 |---|---|---|
 | **M0** | **Laptop rehearsal** (**done** 2026-11-11): service installed with `install.sh`, played from the phone | Phone plays FLAC and AAC through the service |
 | **M1** | Tests (**done** 2026-11-10): fixtures, API, conversion | `cargo test` passes |
-| **M2** | **Mac Mini base system** (**done** 2026-11-13) (`host/setup.sh`): Fedora Server 44 on the SSD, music at `/srv/music`, SSH keys only, `dnf-automatic` for security updates, firewalld deny-by-default, power-on after a power cut, fan control, runs headless | A pulled plug and a reboot both come back unattended; a second run of the script changes nothing |
+| **M2** | **Mac Mini base system** (**done** 2026-11-13) (`host/setup.sh`): Fedora Server 45 on the SSD, music at `/srv/music`, SSH keys only, `dnf-automatic` for security updates, firewalld deny-by-default, power-on after a power cut, fan control, runs headless | A pulled plug and a reboot both come back unattended; a second run of the script changes nothing |
 | **M3** | **Server on the Mac** (**done** 2026-11-13: 1,890 songs converted in ~25 min, ~77/min on 7 threads): copy library and cache over, `install.sh`, measure encode speed, play from the phone on the home network | Phone plays from the Mac; per-core encode speed known |
-| **M4** | WireGuard (**done** 2026-11-13: `localbeat-people`; logins/tokens still to do) plus `add-person NAME` (peer + revocable token, two QR codes) | VM tests pass; a peer added and removed on the Mac |
+| **M4** | WireGuard and people (**done** 2026-11-13: `localbeat-people`, per-person revocable logins, two QR codes, the admin page) | VM tests pass; a peer added and removed on the Mac |
 | **M5** | Dynamic DNS (**done** 2026-11-13: the ASUS router's free DDNS, `vpn.example.com`, in place of Route 53) | The name resolves to the home's public IP; phones use it as their endpoint |
 | **M6** | Library push from LocalBeat Studio: rsync over SSH, key limited by `rrsync` to `/srv/music` | A new rip lands, gets scanned and converted |
 | **M7** | Away from home (**works** 2026-11-13 from mobile data and home Wi-Fi): Fios port forward, CGNAT check (router WAN IP = public IP), phone on LTE | Plays outside the house; a port scan sees nothing |
-| **M8** | Later: Fedora package (RPM), library backups, LAN discovery (mDNS), admin page, Windows service | |
+| **M8** | Later: Fedora package (RPM), library backups, LAN discovery (mDNS), Windows service | |
 
 ### M2: the Mac Mini
 

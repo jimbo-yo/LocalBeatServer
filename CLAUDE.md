@@ -211,10 +211,10 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
 - Request log: one line per call (`localbeat_server::http`: method, u, id,
   type, format, maxBitRate, query, status, ms to headers, Range), never the
   login (`t`/`s`/`p`); getCoverArt at debug only. Tested by `tests/logging.rs`
-- Still to do: nice'd background
-  conversion, our own OpenSubsonic extensions (e.g. "converted and seekable"),
-  revocable tokens and `add-person`, Windows service, LAN
-  discovery, the admin page (see "Installing and onboarding")
+- Still to do: our own OpenSubsonic extensions (e.g. "converted and
+  seekable"), Windows service, LAN discovery. (Done 2026-11-13: background
+  conversion at low priority via the unit's Nice=10; per-person logins;
+  the admin page.)
 
 ## Logins (built 2026-11-13)
 
@@ -330,8 +330,9 @@ access from outside.
 
 ## Open questions
 
-- How LocalBeat authenticates (beyond the WireGuard key): Subsonic token
-  auth is md5(password + salt); OK inside WireGuard? API keys?
+- Authentication: Subsonic token auth (md5(secret + salt)) with random
+  per-person secrets, inside WireGuard (decided 2026-11-13, see Logins).
+  OpenSubsonic API keys only if a reason appears.
 - Backups of the library disk.
 - Encode speed on the Mac Mini: ~77 songs/min with 7 workers (first full
   conversion, 2026-11-13); try workers = 4 (physical cores) for heat.
