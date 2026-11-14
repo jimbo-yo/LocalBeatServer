@@ -327,8 +327,9 @@ Build and test plan: **`docs/plan.md`** (rewritten 2026-11-11 for the Mac
 Mini). Done: tests, laptop rehearsal. Next: the Mac's base system
 (`host/setup.sh`: plain idempotent scripts, no Ansible), then moving the
 server in (copy library + Opus cache, measure encode speed), WireGuard +
-`add-person`, dynamic DNS (done: the router's), push from LocalBeat Studio,
-access from outside.
+`add-person`, dynamic DNS (done: the router's), push from LocalBeat Studio
+(designed 2026-11-14: CDRipPipeline `docs/server-library.md`; the server
+becomes the one master copy, so backups move up), access from outside.
 
 ## Open questions
 
