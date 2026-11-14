@@ -233,8 +233,8 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   (old one stops working; WireGuard keys kept; also for home-only people
   without a tunnel); `remove NAME` deletes both; `list` shows both
 - Subsonic token auth (md5(secret + salt)) needs the secret on the server,
-  hence a random secret rather than a chosen password. LocalBeat doesn't
-  handle the `localbeat://connect` link yet (LocalBeat side, to do)
+  hence a random secret rather than a chosen password. LocalBeat opens the
+  `localbeat://connect` link since 0.9.5 (Connected edition; asks first)
 
 ## Admin page (built 2026-11-13)
 
@@ -335,8 +335,6 @@ access from outside.
 - Backups of the library disk.
 - Encode speed on the Mac Mini: ~77 songs/min with 7 workers (first full
   conversion, 2026-11-13); try workers = 4 (physical cores) for heat.
-- LocalBeat side: handle the `localbeat://connect?server=…&user=…&secret=…`
-  link (decided format, see Logins).
 
 ## The LocalBeat mark (shared by the suite)
 
