@@ -113,6 +113,15 @@ pub fn authenticate(state: &AppState, p: &HashMap<String, String>) -> Result<(),
     if good { Ok(()) } else { Err(error(code::WRONG_AUTH, "Wrong username or password")) }
 }
 
+fn scan_status(scanning: bool, count: usize, last: Option<std::time::SystemTime>) -> Value {
+    let mut v = json!({ "scanning": scanning, "count": count });
+    if let Some(t) = last {
+        let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        v["lastScan"] = json!(iso8601(secs));
+    }
+    v
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
@@ -128,6 +137,16 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
     let int = |k: &str, default: usize| p.get(k).and_then(|v| v.parse().ok()).unwrap_or(default);
     match method.as_str() {
         "ping" => ok(json!({})),
+        // A new album was pushed (LocalBeat Studio): scan now rather than at
+        // the next periodic rescan. Any login may ask; a scan only reads.
+        "startScan" => {
+            let state = state.clone();
+            tokio::spawn(async move { crate::rescan(&state).await });
+            ok(json!({ "scanStatus": scan_status(true, cat.songs.len(), None) }))
+        }
+        "getScanStatus" => ok(json!({
+            "scanStatus": scan_status(state.is_scanning(), cat.songs.len(), state.last_scan())
+        })),
         "getLicense" => ok(json!({ "license": { "valid": true } })),
         "getOpenSubsonicExtensions" => ok(json!({ "openSubsonicExtensions": [] })),
         "getMusicFolders" => ok(json!({ "musicFolders": { "musicFolder": [{ "id": 1, "name": "Music" }] } })),

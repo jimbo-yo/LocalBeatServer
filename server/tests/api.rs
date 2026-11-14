@@ -154,3 +154,54 @@ async fn covers() {
     let none = s.call(&format!("getCoverArt?id={}", s.album_id("Two Discs"))).await.json();
     assert_eq!(error_code(&none), Some(ERR_NOT_FOUND));
 }
+
+/// LocalBeat Studio pushes an album, then asks for a scan: it shows up without
+/// waiting for the periodic rescan, and getScanStatus says when it's done.
+#[tokio::test]
+async fn start_scan_finds_a_pushed_album() {
+    let root = common::scratch("api-scan-root");
+    let copied = std::process::Command::new("cp").arg("-a").arg(common::fixtures().join("FLAC")).arg(&root).status().unwrap();
+    assert!(copied.success());
+    std::fs::create_dir_all(root.join("Miscellaneous")).unwrap();
+    // The album isn't there yet when the server starts.
+    let album = root.join("FLAC/Bruce Springsteen");
+    let parked = common::scratch("api-scan-parked").join("Bruce Springsteen");
+    std::fs::rename(&album, &parked).unwrap();
+    let s = common::server_over(&root, "api-scan");
+    let found = |s: &common::Server| s.state.catalogue.read().unwrap().songs.values().any(|x| x.title == "Thunder Road");
+    assert!(!found(&s));
+
+    // "Pushed": it arrives, and Studio asks for a scan.
+    std::fs::rename(&parked, &album).unwrap();
+    let r = s.call("startScan").await.json();
+    assert_eq!(r["status"], "ok");
+    assert_eq!(r["scanStatus"]["scanning"], true);
+
+    let mut status = Value::Null;
+    for _ in 0..200 {
+        status = s.call("getScanStatus").await.json()["scanStatus"].clone();
+        if status["scanning"] == false && status["lastScan"].is_string() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(status["scanning"], false, "scan finished: {status}");
+    assert!(found(&s), "the pushed album is in the catalogue");
+    assert!(status["count"].as_u64().unwrap() > 0);
+}
+
+/// Two scans asked for at once: one runs, the other follows it (none lost, none overlapping).
+#[tokio::test]
+async fn scans_dont_overlap() {
+    let s = common::server("api-scan-twice");
+    let a = { let st = s.state.clone(); tokio::spawn(async move { localbeat_server::rescan(&st).await }) };
+    let b = { let st = s.state.clone(); tokio::spawn(async move { localbeat_server::rescan(&st).await }) };
+    a.await.unwrap();
+    b.await.unwrap();
+    for _ in 0..200 {
+        if !s.state.is_scanning() { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!s.state.is_scanning());
+    assert!(s.state.last_scan().is_some());
+}

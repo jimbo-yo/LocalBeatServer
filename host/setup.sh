@@ -14,6 +14,8 @@
 #   - WireGuard (wg0, 10.8.0.1, UDP 51820) and localbeat-people, which adds
 #     and removes phones
 #   - the admin page (localbeat-admin, https, port 8443, home network only)
+#   - localbeat-writers: SSH keys for computers that push rips (LocalBeat
+#     Studio), limited to rsync inside /srv/music, home network only
 #   - fan control (macfan, next to this script): the fan follows the CPU
 #     temperature (the SMC alone keeps it at its minimum under Linux)
 #   - switches off what a headless music server doesn't need (Cockpit,
@@ -29,7 +31,7 @@ WG_SERVER_IP=10.8.0.1    # the Mac in the tunnel; phones get 10.8.0.2, .3, ...
 WG_PORT=51820            # forwarded by the router
 ADMIN_PORT=8443          # the admin page, home network only
 OWNER=${SUDO_USER:-musicuser}   # owns the music (pushes from the laptop log in as them)
-HERE=$(cd "$(dirname "$0")" && pwd)   # macfan, localbeat-people and localbeat-admin come from here
+HERE=$(cd "$(dirname "$0")" && pwd)   # macfan, localbeat-people, -admin and -writers come from here
 
 step() { printf '\n==> %s\n' "$*"; }
 ok() { printf '    ok: %s\n' "$*"; }
@@ -73,7 +75,7 @@ ok "$(df -h --output=size,avail "$MUSIC" | tail -1 | awk '{print $1 " music volu
 vgs --noheadings --units g -o vg_free "$VG" | awk '{print "    unallocated, for growing either volume later: " $1}'
 
 step "Packages"
-want=(opus-tools flac wireguard-tools qrencode rsync dnf5-plugin-automatic lm_sensors pciutils)
+want=(opus-tools flac wireguard-tools qrencode rsync rsync-rrsync dnf5-plugin-automatic lm_sensors pciutils)
 missing=()
 for p in "${want[@]}"; do rpm -q "$p" &>/dev/null || missing+=("$p"); done
 if ((${#missing[@]})); then
@@ -186,6 +188,21 @@ if ! cmp -s "$HERE/localbeat-people" /usr/local/sbin/localbeat-people; then
 else
     ok "localbeat-people installed"
 fi
+
+step "Writers (computers that push rips)"
+# The keys themselves are added by the music's owner, without sudo:
+#   localbeat-writers add NAME < key.pub
+[[ -f $HERE/localbeat-writers ]] || { echo "localbeat-writers not found next to setup.sh" >&2; exit 1; }
+if ! cmp -s "$HERE/localbeat-writers" /usr/local/bin/localbeat-writers; then
+    install -m755 "$HERE/localbeat-writers" /usr/local/bin/localbeat-writers
+    restorecon /usr/local/bin/localbeat-writers 2>/dev/null || true
+    did "localbeat-writers installed (localbeat-writers add NAME < key.pub, as $OWNER)"
+else
+    ok "localbeat-writers installed"
+fi
+writers=$(sudo -u "$OWNER" env KEYS_FILE="$(getent passwd "$OWNER" | cut -d: -f6)/.ssh/authorized_keys" \
+    /usr/local/bin/localbeat-writers list 2>/dev/null | cut -f1 | paste -sd, - || true)
+ok "writers: ${writers:-none yet}"
 
 step "Admin page (add and remove people from a browser)"
 # https://<the Mac's home address>:8443, home network only, a self-made

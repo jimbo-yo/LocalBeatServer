@@ -22,6 +22,13 @@ pub struct AppState {
     pub catalogue: RwLock<Arc<Catalogue>>,
     pub converter: Arc<opus::Converter>,
     converting: AtomicBool,
+    /// A scan is running ([rescan]).
+    scanning: AtomicBool,
+    /// Someone asked for a scan while one was running: run another after it,
+    /// so files that arrived mid-scan (a pushed album) aren't missed.
+    scan_again: AtomicBool,
+    /// When the last scan finished.
+    last_scan: RwLock<Option<std::time::SystemTime>>,
 }
 
 impl AppState {
@@ -35,8 +42,19 @@ impl AppState {
             catalogue: RwLock::new(Arc::new(Catalogue::default())),
             converter,
             converting: AtomicBool::new(false),
+            scanning: AtomicBool::new(false),
+            scan_again: AtomicBool::new(false),
+            last_scan: RwLock::new(None),
             config,
         }))
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.scanning.load(Ordering::SeqCst)
+    }
+
+    pub fn last_scan(&self) -> Option<std::time::SystemTime> {
+        *self.last_scan.read().unwrap()
     }
 
     /// Reads the logins again (the people folder may have changed).
@@ -94,7 +112,31 @@ async fn log_request(req: axum::extract::Request, next: axum::middleware::Next) 
 
 /// Scans the libraries (reusing unchanged songs) and, if anything changed,
 /// drops stale Opus copies and converts what's new in the background.
+/// One scan at a time: asked for while one runs, another follows it.
 pub async fn rescan(state: &Arc<AppState>) {
+    loop {
+        if state.scanning.swap(true, Ordering::SeqCst) {
+            // The running scan will go round again.
+            state.scan_again.store(true, Ordering::SeqCst);
+            return;
+        }
+        loop {
+            state.scan_again.store(false, Ordering::SeqCst);
+            scan_once(state).await;
+            *state.last_scan.write().unwrap() = Some(std::time::SystemTime::now());
+            if !state.scan_again.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        state.scanning.store(false, Ordering::SeqCst);
+        // Asked for between the last check and here: take it on.
+        if !state.scan_again.load(Ordering::SeqCst) {
+            return;
+        }
+    }
+}
+
+async fn scan_once(state: &Arc<AppState>) {
     let started = std::time::Instant::now();
     let previous = state.catalogue.read().unwrap().clone();
     let libraries = state.config.libraries.clone();

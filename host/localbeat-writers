@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# The computers that may write to the music library (LocalBeat Studio
+# pushing rips): one SSH key each, limited to rsync inside /srv/music and to
+# the home network. Installed by host/setup.sh as /usr/local/bin/localbeat-writers.
+# Run as the music's owner (musicuser), not with sudo: the keys go in their
+# ~/.ssh/authorized_keys.
+#
+#   localbeat-writers add NAME [PUBKEY-FILE]   (else the key is read from stdin)
+#   localbeat-writers remove NAME
+#   localbeat-writers list
+#
+# Each key's line looks like
+#   restrict,from="192.168.1.0/24",command="/usr/bin/rrsync -munge -no-del /srv/music" ssh-ed25519 AAAA… localbeat-writer:NAME
+# so with that key a computer can only run rsync inside /srv/music (no shell,
+# no forwarding, no other folders, symlinks can't point outside, no
+# deleting), and only from the home network. The firewall already allows SSH
+# from the home network only; from= is a second lock. Your own login key
+# (the one without these options) is left alone.
+#
+# On the computer (LocalBeat Studio's machine):
+#   ssh-keygen -t ed25519 -N '' -C localbeat-studio -f ~/.ssh/localbeat-studio
+#   ssh musicuser@192.168.1.10 localbeat-writers add my-laptop < ~/.ssh/localbeat-studio.pub
+#
+# For tests: KEYS_FILE, LAN (the home network, default: found from the
+# routing table), LIBRARY (default /srv/music), RRSYNC (default /usr/bin/rrsync).
+set -euo pipefail
+
+KEYS_FILE=${KEYS_FILE:-$HOME/.ssh/authorized_keys}
+LIBRARY=${LIBRARY:-/srv/music}
+RRSYNC=${RRSYNC:-/usr/bin/rrsync}
+TAG=localbeat-writer
+
+die() { echo "localbeat-writers: $*" >&2; exit 1; }
+usage() { sed -n '8,10p' "$0" | sed 's/^# *//'; exit 2; }
+
+[[ $EUID -ne 0 ]] || die "run as the music's owner, not with sudo"
+
+valid_name() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "name: lowercase letters, digits and -, e.g. my-laptop"; }
+
+home_network() {
+    if [[ -n ${LAN:-} ]]; then echo "$LAN"; return; fi
+    local iface lan
+    iface=$(ip -o -4 route show default | awk '{print $5; exit}')
+    lan=$(ip -o -4 route show dev "$iface" scope link | awk '{print $1; exit}')
+    [[ $lan =~ ^(10|172|192\.168)\.[0-9.]+/[0-9]+$ ]] || die "home network not found (got '$lan'); set LAN=192.168.1.0/24"
+    echo "$lan"
+}
+
+# Lines tagged for NAME (exact), as line numbers.
+lines_for() { grep -n -E " $TAG:$1\$" "$KEYS_FILE" 2>/dev/null | cut -d: -f1 || true; }
+
+cmd_add() {
+    local name=$1 src=${2:--}
+    valid_name "$name"
+    [[ -x $RRSYNC ]] || die "$RRSYNC not found: sudo dnf install rsync-rrsync (host/setup.sh installs it)"
+    [[ -d $LIBRARY ]] || die "$LIBRARY not found"
+    local key
+    if [[ $src == - ]]; then key=$(head -c 16384 | tr -d '\r'); else key=$(tr -d '\r' <"$src"); fi
+    key=$(printf '%s\n' "$key" | grep -v '^[[:space:]]*$' || true)
+    [[ $(printf '%s\n' "$key" | wc -l) -eq 1 ]] || die "expected one public key line"
+    # Only the type and the key itself; the computer's own comment is replaced by ours.
+    read -r type blob _ <<<"$key"
+    [[ $type =~ ^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\.com)$ ]] || die "not an SSH public key (a .pub file)"
+    printf '%s %s\n' "$type" "$blob" | ssh-keygen -l -f - >/dev/null 2>&1 || die "not a valid SSH public key"
+    [[ -z $(lines_for "$name") ]] || die "$name already has a key: remove it first"
+    if [[ -f $KEYS_FILE ]] && grep -qF " $blob " "$KEYS_FILE"; then
+        die "that key is already in $KEYS_FILE (under another name, or as a normal login)"
+    fi
+    local lan
+    lan=$(home_network)
+    mkdir -p "$(dirname "$KEYS_FILE")"
+    chmod 700 "$(dirname "$KEYS_FILE")"
+    [[ -f $KEYS_FILE ]] || install -m600 /dev/null "$KEYS_FILE"
+    # Make sure the file ends with a newline before appending.
+    [[ ! -s $KEYS_FILE || -z $(tail -c1 "$KEYS_FILE") ]] || echo >>"$KEYS_FILE"
+    printf 'restrict,from="%s",command="%s -munge -no-del %s" %s %s %s:%s\n' \
+        "$lan" "$RRSYNC" "$LIBRARY" "$type" "$blob" "$TAG" "$name" >>"$KEYS_FILE"
+    restorecon "$KEYS_FILE" 2>/dev/null || true
+    echo "$name may now write to $LIBRARY with rsync, from $lan only."
+    printf '%s\n' "$type $blob" | ssh-keygen -l -f - | awk '{print "key: " $2}'
+}
+
+cmd_remove() {
+    local name=$1
+    valid_name "$name"
+    [[ -n $(lines_for "$name") ]] || die "no writer called $name"
+    local tmp
+    tmp=$(mktemp "$KEYS_FILE.XXXXXX")
+    grep -v -E " $TAG:$name\$" "$KEYS_FILE" >"$tmp" || true
+    chmod 600 "$tmp"
+    mv "$tmp" "$KEYS_FILE"
+    restorecon "$KEYS_FILE" 2>/dev/null || true
+    echo "$name can no longer write to the library."
+}
+
+cmd_list() {
+    [[ -f $KEYS_FILE ]] || return 0
+    grep -E " $TAG:[a-z0-9-]+\$" "$KEYS_FILE" | while read -r line; do
+        local name from fp
+        name=${line##* $TAG:}
+        from=$(sed -n 's/.*from="\([^"]*\)".*/\1/p' <<<"$line")
+        fp=$(awk '{for (i = 1; i <= NF; i++) if ($i ~ /^(ssh-|ecdsa-|sk-)/) { print $i " " $(i+1); exit }}' <<<"$line" \
+            | ssh-keygen -l -f - 2>/dev/null | awk '{print $2}')
+        printf '%s\tfrom %s\t%s\n' "$name" "$from" "$fp"
+    done
+}
+
+case ${1:-} in
+    add) (($# >= 2 && $# <= 3)) || usage; cmd_add "$2" "${3:--}" ;;
+    remove) (($# == 2)) || usage; cmd_remove "$2" ;;
+    list) (($# == 1)) || usage; cmd_list ;;
+    *) usage ;;
+esac
