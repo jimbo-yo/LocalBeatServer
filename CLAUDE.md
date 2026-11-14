@@ -236,6 +236,25 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   hence a random secret rather than a chosen password. LocalBeat doesn't
   handle the `localbeat://connect` link yet (LocalBeat side, to do)
 
+## Admin page (built 2026-11-13)
+
+- **`host/localbeat-admin`** (Python 3, standard library only): HTTPS on
+  the Mac's home address, **https://192.168.1.10:8443**, firewalled to
+  the home network (not the tunnel: user's choice). Self-made certificate
+  from setup.sh (10 years; the browser warns once; Let's Encrypt can't
+  issue for a home-only page without opening port 80 or owning a DNS zone).
+  Admin password (`sudo localbeat-admin set-password`, scrypt hash in
+  /etc/localbeat/admin-password; HTTP Basic, wrong tries slowed 2 s).
+- Does nothing itself: runs `localbeat-people` (`add/login --json`, `list
+  --tsv`), so page and terminal agree. List of people (tunnel, last seen,
+  login), Add (both QR codes, labelled 1 WireGuard app / 2 camera-LocalBeat,
+  shown once, plus the login as text), New login, Remove (confirm page).
+  Forms need this start's token and a same-origin request (no CSRF);
+  no-store, CSP, no request logging. `localbeat-admin.service` runs as root
+  (WireGuard), sandboxed to /etc/wireguard and /etc/localbeat; starts once
+  the password exists. Test: `host/test-admin.sh` on the Mac (24 checks, no
+  root, scratch files)
+
 ## Installing and onboarding (decided 2026-11-09)
 
 **Runs as a normal background program, no containers** (user: "the less the
@@ -273,9 +292,8 @@ Also decided (user, 2026-11-09):
   and LocalBeat offers "LocalBeat server found on <computer>" in Settings:
   no address to type and no WireGuard at home. Away from home still needs
   WireGuard (or Tailscale/Headscale for other people)
-- **A small admin web page** later ("Add a person" → shows the two QR codes,
-  remove a person), for people who won't use a terminal, e.g. on Windows.
-  Reachable from the LAN / tunnel only, behind an admin login
+- **A small admin web page**: built for Linux (see "Admin page"); a
+  Windows version would come with the Windows service
 
 ## Navidrome trial (dev/navidrome, 0.64.2, 2026-11-09)
 

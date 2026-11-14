@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""LocalBeat admin page: add and remove people from a browser.
+
+    sudo localbeat-admin set-password
+    localbeat-admin serve [--listen IP:PORT]      (run by localbeat-admin.service)
+
+A small HTTPS page on the home network only (host/setup.sh: firewall, a
+self-made certificate, the service). It does nothing itself: every action runs
+localbeat-people, so the page and the terminal behave the same. Adding a
+person shows both QR codes once: 1 for the WireGuard app, 2 for the phone's
+camera (LocalBeat). Login: an admin password (HTTP Basic over TLS; user name
+ignored), stored as an scrypt hash. Forms carry a per-start token and must
+come from the page itself, so another website can't act through the browser.
+
+Standard library only. For tests: PEOPLE_CMD, PASSWORD_FILE, CERT, KEY.
+"""
+
+import argparse
+import base64
+import getpass
+import hashlib
+import hmac
+import html
+import http.server
+import json
+import os
+import re
+import secrets
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+
+PEOPLE_CMD = os.environ.get("PEOPLE_CMD", "/usr/local/sbin/localbeat-people")
+PASSWORD_FILE = os.environ.get("PASSWORD_FILE", "/etc/localbeat/admin-password")
+CERT = os.environ.get("CERT", "/etc/localbeat/admin.crt")
+KEY = os.environ.get("KEY", "/etc/localbeat/admin.key")
+NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
+CSRF = secrets.token_urlsafe(24)  # new on every start
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+# ---- the admin password ----
+
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"scrypt${salt.hex()}${digest.hex()}"
+
+
+def check_password(password):
+    try:
+        stored = open(PASSWORD_FILE).read().strip()
+        _, salt, _ = stored.split("$")
+    except (OSError, ValueError):
+        return False
+    return hmac.compare_digest(hash_password(password, bytes.fromhex(salt)), stored)
+
+
+def set_password():
+    first = getpass.getpass("New admin password: ")
+    if len(first) < 8:
+        sys.exit("At least 8 characters, please.")
+    if getpass.getpass("Again: ") != first:
+        sys.exit("They don't match.")
+    old = os.umask(0o077)
+    try:
+        with open(PASSWORD_FILE + ".new", "w") as f:
+            f.write(hash_password(first) + "\n")
+        os.replace(PASSWORD_FILE + ".new", PASSWORD_FILE)
+    finally:
+        os.umask(old)
+    print(f"Saved in {PASSWORD_FILE}. Restart not needed.")
+
+
+# ---- localbeat-people ----
+
+def people(*args):
+    """Runs localbeat-people; (ok, stdout or the error message)."""
+    try:
+        r = subprocess.run([PEOPLE_CMD, *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    if r.returncode != 0:
+        return False, (r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}").removeprefix("localbeat-people: ")
+    return True, r.stdout
+
+
+def list_people():
+    ok, out = people("list", "--tsv")
+    if not ok:
+        return None, out
+    rows = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 4:
+            rows.append(parts)
+    return rows, None
+
+
+def qr_svg(text):
+    r = subprocess.run(["qrencode", "-t", "SVG", "-m", "2", "-s", "6", "-o", "-"],
+                       input=text, capture_output=True, text=True)
+    svg = r.stdout
+    return svg[svg.find("<svg"):] if "<svg" in svg else "<p>(qrencode failed)</p>"
+
+
+def ago(secs):
+    if secs == "-":
+        return "never connected"
+    s = int(secs)
+    if s < 120:
+        return "connected just now"
+    if s < 7200:
+        return f"last seen {s // 60} min ago"
+    if s < 172800:
+        return f"last seen {s // 3600} h ago"
+    return f"last seen {s // 86400} days ago"
+
+
+# ---- pages ----
+
+STYLE = """
+:root { --bg: #f6f4ef; --fg: #1b2a3a; --card: #fff; --muted: #5d6b78; --gold: #f2b33d; --line: #ddd8cc; --bad: #b3261e; }
+@media (prefers-color-scheme: dark) { :root { --bg: #111a24; --fg: #e8e4da; --card: #1b2a3a; --muted: #a3aebb; --line: #2c3e52; --bad: #ff8a80; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 1.4rem; margin: 0 0 4px; } h1 span { color: var(--gold); }
+h2 { font-size: 1.1rem; margin: 28px 0 8px; }
+p.sub { color: var(--muted); margin: 0 0 20px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin: 12px 0; }
+table { width: 100%; border-collapse: collapse; }
+td, th { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+th { color: var(--muted); font-weight: 600; font-size: .85rem; }
+td.actions { text-align: right; white-space: nowrap; }
+input[type=text] { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); width: 14em; max-width: 100%; }
+button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
+button.primary { background: var(--gold); border-color: var(--gold); color: #1b2a3a; font-weight: 600; }
+button.danger { color: var(--bad); }
+form.inline { display: inline; }
+.error { color: var(--bad); font-weight: 600; }
+.muted { color: var(--muted); }
+.qrs { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+.qr { text-align: center; } .qr svg { width: 100%; max-width: 280px; height: auto; background: #fff; border-radius: 6px; }
+.step { display: inline-block; background: var(--gold); color: #1b2a3a; border-radius: 50%; width: 1.7em; height: 1.7em; line-height: 1.7em; font-weight: 700; margin-right: 6px; }
+code { font-size: .95em; word-break: break-all; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 8px 0; } dt { color: var(--muted); }
+"""
+
+
+def page(title, body):
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title><style>{STYLE}</style></head>
+<body><main><h1><span>&#9835;</span> LocalBeat server</h1>{body}</main></body></html>"""
+
+
+def form(action, label, name="", cls="", extra=""):
+    return (f'<form class="inline" method="post" action="{action}">'
+            f'<input type="hidden" name="csrf" value="{CSRF}">'
+            f'<input type="hidden" name="name" value="{html.escape(name)}">{extra}'
+            f'<button class="{cls}">{label}</button></form>')
+
+
+def home_page(error=None, notice=None):
+    rows, err = list_people()
+    parts = ['<p class="sub">People who can use the music server.</p>']
+    if error:
+        parts.append(f'<p class="error">{html.escape(error)}</p>')
+    if notice:
+        parts.append(f'<p>{html.escape(notice)}</p>')
+    if rows is None:
+        parts.append(f'<p class="error">Could not list people: {html.escape(err)}</p>')
+    elif not rows:
+        parts.append('<div class="card muted">No one yet.</div>')
+    else:
+        trs = []
+        for name, ip, secs, login in rows:
+            tunnel = "home only (no tunnel)" if ip == "-" else f"{html.escape(ip)} &middot; {ago(secs)}"
+            login_txt = "login" if login == "yes" else '<span class="error">no login</span>'
+            actions = (form("/login", "New login", name) + " "
+                       + f'<form class="inline" method="get" action="/remove"><input type="hidden" name="name" value="{html.escape(name)}"><button class="danger">Remove</button></form>')
+            trs.append(f"<tr><td><b>{html.escape(name)}</b></td><td>{tunnel}</td><td>{login_txt}</td><td class=\"actions\">{actions}</td></tr>")
+        parts.append('<div class="card"><table><tr><th>Name</th><th>Tunnel</th><th>Login</th><th></th></tr>'
+                     + "".join(trs) + "</table></div>")
+    parts.append(f"""<h2>Add a person</h2><div class="card">
+<form method="post" action="/add"><input type="hidden" name="csrf" value="{CSRF}">
+<input type="text" name="name" placeholder="e.g. sam-pixel" pattern="[a-z0-9][a-z0-9\\-]{{0,30}}" required autocomplete="off">
+<button class="primary">Add</button></form>
+<p class="muted">Lowercase letters, digits and -. Have their phone ready: the next page shows two QR codes, once.</p></div>""")
+    return page("LocalBeat server", "".join(parts))
+
+
+def result_page(d, with_wireguard):
+    name = html.escape(d["name"])
+    blocks = []
+    if with_wireguard:
+        blocks.append(f"""<div class="card qr"><p><span class="step">1</span><b>WireGuard app</b></p>
+{qr_svg(d["wireguard"])}
+<p class="muted">In the WireGuard app: <b>+</b> &rarr; <b>Scan from QR code</b>. Then Edit &rarr; Applications: include LocalBeat only.
+This code holds the phone's private key: scan it now, don't photograph it.</p></div>""")
+    step = "2" if with_wireguard else "&#10003;"
+    blocks.append(f"""<div class="card qr"><p><span class="step">{step}</span><b>LocalBeat</b></p>
+{qr_svg(d["link"])}
+<p class="muted">Scan with the phone's <b>camera</b> (not the WireGuard app), once LocalBeat can open such links. Or type into LocalBeat &rarr; Settings &rarr; Music server:</p>
+<dl><dt>Address</dt><dd><code>{html.escape(d["server"])}</code></dd><dt>User</dt><dd><code>{name}</code></dd>
+<dt>Password</dt><dd><code>{html.escape(d["secret"])}</code></dd></dl></div>""")
+    what = f"Added <b>{name}</b>." if with_wireguard else f"New login for <b>{name}</b>; the old one no longer works."
+    return page(f"{d['name']} - LocalBeat server",
+                f'<p class="sub">{what} These codes are shown only now: leaving this page loses them.</p>'
+                f'<div class="qrs">{"".join(blocks)}</div><p><a href="/">&larr; Back to people</a></p>')
+
+
+def remove_page(name):
+    return page(f"Remove {name}?", f"""<div class="card"><p>Remove <b>{html.escape(name)}</b>? Their phone can no longer
+connect or log in. To let them back, add them again (new codes).</p>
+{form("/remove", "Remove", name, "danger")} <a href="/">Cancel</a></div>""")
+
+
+# ---- the server ----
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "localbeat-admin"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        pass  # actions are logged explicitly; no request lines (no secrets either way)
+
+    def send(self, status, body, ctype="text/html; charset=utf-8", headers=()):
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def authorised(self):
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Basic "):
+            try:
+                _, _, password = base64.b64decode(auth[6:]).decode().partition(":")
+            except ValueError:
+                password = ""
+            if check_password(password):
+                return True
+            log(f"wrong admin password from {self.client_address[0]}")
+            time.sleep(2)  # slows guessing
+        self.send(401, page("Log in", "<p>Admin password needed.</p>"),
+                  headers=[("WWW-Authenticate", 'Basic realm="LocalBeat admin", charset="UTF-8"')])
+        return False
+
+    def do_GET(self):
+        if not self.authorised():
+            return
+        url = urllib.parse.urlsplit(self.path)
+        if url.path == "/":
+            self.send(200, home_page())
+        elif url.path == "/remove":
+            name = urllib.parse.parse_qs(url.query).get("name", [""])[0]
+            if NAME.match(name):
+                self.send(200, remove_page(name))
+            else:
+                self.send(400, home_page(error="Not a valid name."))
+        else:
+            self.send(404, page("Not found", '<p>Not found. <a href="/">People</a></p>'))
+
+    def do_POST(self):
+        if not self.authorised():
+            return
+        # Only forms from this page: same origin, and this start's token.
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host", "")
+        if origin is not None and urllib.parse.urlsplit(origin).netloc != host:
+            self.send(403, page("Refused", "<p>That request didn't come from this page.</p>"))
+            return
+        length = min(int(self.headers.get("Content-Length") or 0), 4096)
+        fields = urllib.parse.parse_qs(self.rfile.read(length).decode(errors="replace"))
+        if not hmac.compare_digest(fields.get("csrf", [""])[0], CSRF):
+            self.send(403, home_page(error="The page was out of date (the admin service restarted?). Try again."))
+            return
+        name = fields.get("name", [""])[0].strip()
+        if not NAME.match(name):
+            self.send(400, home_page(error="Name: lowercase letters, digits and -, starting with a letter or digit (e.g. sam-pixel)."))
+            return
+        who = self.client_address[0]
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/add":
+            ok, out = people("add", name, "--json")
+            if not ok:
+                self.send(400, home_page(error=out))
+                return
+            log(f"added {name} (from {who})")
+            self.send(200, result_page(json.loads(out), with_wireguard=True))
+        elif path == "/login":
+            ok, out = people("login", name, "--json")
+            if not ok:
+                self.send(400, home_page(error=out))
+                return
+            log(f"new login for {name} (from {who})")
+            self.send(200, result_page(json.loads(out), with_wireguard=False))
+        elif path == "/remove":
+            ok, out = people("remove", name)
+            if not ok:
+                self.send(400, home_page(error=out))
+                return
+            log(f"removed {name} (from {who})")
+            self.send(303, "", headers=[("Location", "/?removed")])
+        else:
+            self.send(404, page("Not found", "<p>Not found.</p>"))
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        # Browsers that haven't accepted the certificate yet drop the TLS handshake.
+        if not isinstance(exc, (ssl.SSLError, ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
+def serve(listen):
+    host, _, port = listen.rpartition(":")
+    if not os.path.exists(PASSWORD_FILE):
+        sys.exit(f"No admin password yet: sudo localbeat-admin set-password")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(CERT, KEY)
+    httpd = Server((host, int(port)), Handler)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    log(f"admin page on https://{listen}")
+    httpd.serve_forever()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="LocalBeat admin page")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve")
+    s.add_argument("--listen", default="127.0.0.1:8443", help="IP:PORT (the Mac's home-network address)")
+    sub.add_parser("set-password")
+    args = ap.parse_args()
+    if args.cmd == "set-password":
+        set_password()
+    else:
+        serve(args.listen)
+
+
+if __name__ == "__main__":
+    main()

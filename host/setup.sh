@@ -13,6 +13,7 @@
 #   - power on again after a power cut (the Mac's chipset setting)
 #   - WireGuard (wg0, 10.8.0.1, UDP 51820) and localbeat-people, which adds
 #     and removes phones
+#   - the admin page (localbeat-admin, https, port 8443, home network only)
 #   - fan control (macfan, next to this script): the fan follows the CPU
 #     temperature (the SMC alone keeps it at its minimum under Linux)
 #   - switches off what a headless music server doesn't need (Cockpit,
@@ -26,8 +27,9 @@ MUSIC=/srv/music
 MUSIC_PORT=4533          # the LocalBeat server (server.toml "listen")
 WG_SERVER_IP=10.8.0.1    # the Mac in the tunnel; phones get 10.8.0.2, .3, ...
 WG_PORT=51820            # forwarded by the router
+ADMIN_PORT=8443          # the admin page, home network only
 OWNER=${SUDO_USER:-musicuser}   # owns the music (pushes from the laptop log in as them)
-HERE=$(cd "$(dirname "$0")" && pwd)   # macfan and localbeat-people come from here
+HERE=$(cd "$(dirname "$0")" && pwd)   # macfan, localbeat-people and localbeat-admin come from here
 
 step() { printf '\n==> %s\n' "$*"; }
 ok() { printf '    ok: %s\n' "$*"; }
@@ -183,6 +185,84 @@ if ! cmp -s "$HERE/localbeat-people" /usr/local/sbin/localbeat-people; then
     did "localbeat-people installed (sudo localbeat-people add NAME)"
 else
     ok "localbeat-people installed"
+fi
+
+step "Admin page (add and remove people from a browser)"
+# https://<the Mac's home address>:8443, home network only, a self-made
+# certificate (the browser warns once), an admin password.
+[[ -f $HERE/localbeat-admin ]] || { echo "localbeat-admin not found next to setup.sh" >&2; exit 1; }
+lan_ip=$(ip -o -4 addr show dev "$iface" | awk '{print $4; exit}' | cut -d/ -f1)
+restart=no
+if ! cmp -s "$HERE/localbeat-admin" /usr/local/sbin/localbeat-admin; then
+    install -m755 "$HERE/localbeat-admin" /usr/local/sbin/localbeat-admin
+    restorecon /usr/local/sbin/localbeat-admin 2>/dev/null || true
+    restart=yes
+    did "localbeat-admin installed"
+fi
+if [[ ! -f /etc/localbeat/admin.crt ]]; then
+    install -d -m750 -o root -g root /etc/localbeat 2>/dev/null || true
+    (umask 077; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+        -subj "/CN=LocalBeat server" \
+        -addext "subjectAltName=DNS:$(hostname),DNS:$(hostname).local,IP:$lan_ip" \
+        -keyout /etc/localbeat/admin.key -out /etc/localbeat/admin.crt 2>/dev/null)
+    chmod 644 /etc/localbeat/admin.crt
+    restart=yes
+    did "certificate made (10 years, for $lan_ip)"
+fi
+unit=/etc/systemd/system/localbeat-admin.service
+read -r -d '' want_unit <<EOF || true
+[Unit]
+Description=LocalBeat admin page (add and remove people)
+After=network-online.target
+Wants=network-online.target
+# Starts once there is an admin password: sudo localbeat-admin set-password
+ConditionPathExists=/etc/localbeat/admin-password
+
+[Service]
+ExecStart=/usr/local/sbin/localbeat-admin serve --listen $lan_ip:$ADMIN_PORT
+Restart=on-failure
+RestartSec=5
+# Root, because adding a person changes WireGuard (via localbeat-people);
+# writable: WireGuard's and LocalBeat's settings only.
+ProtectSystem=strict
+ReadWritePaths=/etc/wireguard /etc/localbeat
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+if [[ ! -f $unit || $(cat "$unit") != "$want_unit" ]]; then
+    printf '%s\n' "$want_unit" >"$unit"
+    systemctl daemon-reload
+    restart=yes
+    did "localbeat-admin.service written"
+fi
+systemctl enable --quiet localbeat-admin.service
+rule="rule family=\"ipv4\" source address=\"$lan\" port port=\"$ADMIN_PORT\" protocol=\"tcp\" accept"
+if ! firewall-cmd --permanent --zone="$zone" --query-rich-rule="$rule" &>/dev/null; then
+    firewall-cmd --permanent --zone="$zone" --add-rich-rule="$rule" >/dev/null
+    firewall-cmd --reload >/dev/null
+    did "TCP $ADMIN_PORT from $lan"
+fi
+if [[ ! -f /etc/localbeat/admin-password ]]; then
+    echo "    to do: sudo localbeat-admin set-password && sudo systemctl start localbeat-admin"
+else
+    if [[ $restart == yes ]] || ! systemctl is-active --quiet localbeat-admin; then
+        systemctl restart localbeat-admin
+    fi
+    sleep 1
+    if systemctl is-active --quiet localbeat-admin; then
+        ok "https://$lan_ip:$ADMIN_PORT"
+    else
+        echo "    FAILED: localbeat-admin isn't running: journalctl -u localbeat-admin" >&2
+    fi
 fi
 
 step "Automatic security updates"

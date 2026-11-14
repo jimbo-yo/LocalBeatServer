@@ -3,10 +3,10 @@
 # (key pair) for their phone and a login for LocalBeat. Installed by
 # host/setup.sh as /usr/local/sbin/localbeat-people.
 #
-#   sudo localbeat-people add NAME [--endpoint HOST]
-#   sudo localbeat-people login NAME
+#   sudo localbeat-people add NAME [--endpoint HOST] [--json]
+#   sudo localbeat-people login NAME [--json]
 #   sudo localbeat-people remove NAME
-#   sudo localbeat-people list
+#   sudo localbeat-people list [--tsv]
 #
 # add: makes the phone's WireGuard keys and adds its peer to wg0 (without
 # dropping the others), makes a login, and shows two QR codes:
@@ -26,6 +26,11 @@
 # use, kept in /etc/localbeat/wireguard-endpoint. Logins: a file per person in
 # /etc/localbeat/people (root:localbeat 640), read by the server on reload.
 #
+# --json / --tsv: for the admin page (localbeat-admin): add and login print
+# one JSON object (name, wireguard config, LocalBeat link, server, secret)
+# instead of QR codes; list prints name, tunnel IP, seconds since the last
+# handshake (- = never), login yes/no, tab-separated.
+#
 # For tests: WG_CONF, ENDPOINT_FILE, PEOPLE_DIR, NO_SYNC=1 (don't touch wg0
 # or the server) and PRINT_CONFIG=1 (text instead of QR codes).
 set -euo pipefail
@@ -38,6 +43,8 @@ NET=10.8.0
 PORT=51820
 MUSIC_PORT=4533
 SERVER_URL="http://$SERVER_IP:$MUSIC_PORT"
+JSON=""        # --json: add/login print one JSON object
+WG_TEXT=""     # the new phone's WireGuard config, for --json
 
 die() { echo "localbeat-people: $*" >&2; exit 1; }
 usage() { sed -n '6,9p' "$0" | sed 's/^# *//'; exit 2; }
@@ -66,6 +73,14 @@ reload_server() {
 has_peer() { grep -qx "# person: $1" "$WG_CONF"; }
 has_login() { [[ -f $PEOPLE_DIR/$1 ]]; }
 
+# A JSON string: the values here are names, base64 keys, URLs and newlines.
+json_str() {
+    local v=${1//\\/\\\\}
+    v=${v//\"/\\\"}
+    v=${v//$'\n'/\\n}
+    printf '"%s"' "$v"
+}
+
 show_qr() {
     if [[ -n ${PRINT_CONFIG:-} ]]; then
         printf '%s\n' "$1"
@@ -93,14 +108,22 @@ make_login() {
 
     local server_enc=${SERVER_URL//:/%3A}
     server_enc=${server_enc//\//%2F}
+    local link="localbeat://connect?server=$server_enc&user=$name&secret=$secret"
+    if [[ -n $JSON ]]; then
+        printf '{"name": %s, "wireguard": %s, "link": %s, "server": %s, "secret": %s}\n' \
+            "$(json_str "$name")" "$(json_str "$WG_TEXT")" "$(json_str "$link")" \
+            "$(json_str "$SERVER_URL")" "$(json_str "$secret")"
+        return
+    fi
     echo
-    echo "LocalBeat login for $name: scan with the phone's camera (it opens LocalBeat),"
+    echo "LocalBeat login for $name. This QR code is for LocalBeat, NOT the WireGuard"
+    echo "app: scan it with the phone's camera (once LocalBeat can open such links),"
     echo "or type it in LocalBeat's Settings -> Music server:"
     echo "  address  $SERVER_URL"
     echo "  user     $name"
     echo "  secret   $secret"
     echo
-    show_qr "localbeat://connect?server=$server_enc&user=$name&secret=$secret"
+    show_qr "$link"
 }
 
 cmd_list() {
@@ -118,6 +141,15 @@ cmd_list() {
         done
     } |
     while read -r name ip key; do
+        if [[ -n ${TSV:-} ]]; then
+            local secs=-
+            if [[ $ip != - ]]; then
+                seen=$(awk -v k="$key" '$1==k{print $2}' <<<"$handshakes")
+                [[ -n $seen && $seen != 0 ]] && secs=$((now - seen))
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$name" "${ip%/32}" "$secs" "$(has_login "$name" && echo yes || echo no)"
+            continue
+        fi
         if [[ $ip == - ]]; then
             tunnel="no tunnel"
         else
@@ -162,12 +194,17 @@ cmd_add() {
         "$name" "$(date +%F)" "$pub" "$psk" "$ip" >>"$WG_CONF"
     sync_wg
 
+    WG_TEXT=$(printf '[Interface]\nAddress = %s/32\nPrivateKey = %s\n\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nEndpoint = %s:%s\nAllowedIPs = %s/32\n' \
+        "$ip" "$priv" "$server_pub" "$psk" "$endpoint" "$PORT" "$SERVER_IP")
+    if [[ -n $JSON ]]; then
+        make_login "$name"
+        return
+    fi
     echo
     echo "1 of 2. Added $name at $ip. In the WireGuard app: + -> Scan from QR code."
     echo "This QR holds $name's private key: scan it now, don't photograph or send it."
     echo
-    show_qr "$(printf '[Interface]\nAddress = %s/32\nPrivateKey = %s\n\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nEndpoint = %s:%s\nAllowedIPs = %s/32\n' \
-        "$ip" "$priv" "$server_pub" "$psk" "$endpoint" "$PORT" "$SERVER_IP")"
+    show_qr "$WG_TEXT"
     echo
     echo "Then in the app: name the tunnel, Edit -> Applications: include LocalBeat only;"
     echo "Android Settings -> Network -> VPN -> the tunnel: Always-on VPN."
@@ -179,7 +216,7 @@ cmd_add() {
 cmd_login() {
     local name=$1
     valid_name "$name"
-    has_login "$name" && echo "Replacing $name's login: the old secret stops working."
+    [[ -z $JSON ]] && has_login "$name" && echo "Replacing $name's login: the old secret stops working."
     make_login "$name"
 }
 
@@ -216,13 +253,22 @@ case ${1:-} in
         while (($#)); do
             case $1 in
                 --endpoint) endpoint=${2:?--endpoint HOST}; shift 2 ;;
+                --json) JSON=1; shift ;;
                 *) usage ;;
             esac
         done
         cmd_add "$name" "$endpoint"
         ;;
-    login) [[ $# -eq 2 ]] || usage; cmd_login "$2" ;;
+    login)
+        [[ $# -ge 2 ]] || usage
+        [[ ${3:-} == --json ]] && JSON=1
+        [[ $# -eq 2 || -n $JSON ]] || usage
+        cmd_login "$2"
+        ;;
     remove) [[ $# -eq 2 ]] || usage; cmd_remove "$2" ;;
-    list) cmd_list ;;
+    list)
+        [[ ${2:-} == --tsv ]] && TSV=1
+        cmd_list
+        ;;
     *) usage ;;
 esac
