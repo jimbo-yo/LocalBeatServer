@@ -223,8 +223,8 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   "/etc/localbeat/people"`. The server reads the folder at start and on
   SIGHUP (`systemctl reload localbeat-server`, the unit's ExecReload), so
   adding or revoking needs no restart. `[[user]]` in the settings still
-  works (the shared `dev` login, until everyone has their own) and wins over
-  a people file of the same name. Bad names, secrets under 16 characters and
+  works and wins over a people file of the same name; the Mac has none
+  since 2026-11-13 (`dev` removed: per-person logins only). Bad names, secrets under 16 characters and
   hidden files are skipped with a warning. Tests: `tests/logins.rs`
 - `localbeat-people add NAME` makes the WireGuard peer *and* the login and
   shows two QR codes (1: WireGuard config; 2: the
@@ -271,8 +271,10 @@ better").
   laptop: `--allow-read` the two `~/Music` folders (drop-in: ProtectHome=tmpfs
   + BindReadOnlyPaths), `--seed-cache ~/.cache/localbeat-server` (cache files
   are keyed by path inside the library, so they carry over). Same port 4534
-  as the dev config: run the service or a terminal server, not both. Later a
-  Fedora package (RPM)
+  as the dev config: run the service or a terminal server, not both. The
+  laptop's service is disabled since 2026-11-13 (the Mac serves); the dev
+  config and `cargo run` remain for development. Later a Fedora package
+  (RPM)
 - Windows (desktop server): a **Windows service** (starts with Windows, no
   login needed) plus an installer; macOS later via launchd
 - So that it's truly one program everywhere (Windows especially), move the
@@ -335,7 +337,8 @@ access from outside.
   OpenSubsonic API keys only if a reason appears.
 - Backups of the library disk.
 - Encode speed on the Mac Mini: ~77 songs/min with 7 workers (first full
-  conversion, 2026-11-13); try workers = 4 (physical cores) for heat.
+  conversion, 2026-11-13). Now `workers = 4` (physical cores; less heat);
+  measure on the next big batch.
 
 ## The LocalBeat mark (shared by the suite)
 
