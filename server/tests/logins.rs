@@ -1,0 +1,100 @@
+//! Per-person logins from the people folder, and reloading them.
+
+mod common;
+
+use common::{PASSWORD, USER};
+use localbeat_server::config::{Config, User, valid_name};
+use localbeat_server::{AppState, router};
+use md5::{Digest, Md5};
+use std::path::Path;
+
+const ALICE: &str = "Xq7mP2vL9sKd4wRt8yBn3cHj";
+const BOB: &str = "Zu5eN1aT6gWf0oYi2rMb7kQx";
+
+fn config(people: Option<&Path>) -> Config {
+    Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        libraries: vec![common::fixtures().join("FLAC")],
+        cache: common::scratch("logins-cache"),
+        workers: Some(1),
+        rescan_minutes: 10,
+        users: vec![User { name: USER.into(), password: PASSWORD.into() }],
+        people: people.map(Path::to_path_buf),
+    }
+}
+
+/// `ping` as `user` with token auth; true if the server let them in.
+async fn can_log_in(app: &axum::Router, user: &str, password: &str) -> bool {
+    use tower::ServiceExt;
+    let salt = "5a1t";
+    let token = hex::encode(Md5::digest(format!("{password}{salt}").as_bytes()));
+    let uri = format!("/rest/ping?u={user}&t={token}&s={salt}&v=1.16.1&c=t&f=json");
+    let res = app.clone().oneshot(axum::http::Request::get(uri).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    v["subsonic-response"]["status"] == "ok"
+}
+
+#[tokio::test]
+async fn people_folder_add_and_revoke() {
+    let dir = common::scratch("logins-people");
+    std::fs::write(dir.join("alice"), format!("{ALICE}\n")).unwrap();
+    std::fs::write(dir.join("Bad Name"), ALICE).unwrap(); // not a valid name
+    std::fs::write(dir.join("shorty"), "too-short").unwrap(); // secret too short
+    std::fs::write(dir.join(".alice.swp"), ALICE).unwrap(); // hidden: ignored
+    std::fs::write(dir.join(USER), BOB).unwrap(); // also a [[user]]: the [[user]] wins
+
+    let state = AppState::new(config(Some(&dir))).unwrap();
+    let app = router(state.clone());
+    assert!(can_log_in(&app, "alice", ALICE).await);
+    assert!(!can_log_in(&app, "alice", BOB).await);
+    assert!(!can_log_in(&app, "shorty", "too-short").await);
+    assert!(can_log_in(&app, USER, PASSWORD).await);
+    assert!(!can_log_in(&app, USER, BOB).await);
+    let names: Vec<String> = state.logins.read().unwrap().iter().map(|u| u.name.clone()).collect();
+    assert_eq!(names, [USER, "alice"]);
+
+    // Adding someone takes effect on reload, not before.
+    std::fs::write(dir.join("bob"), BOB).unwrap();
+    assert!(!can_log_in(&app, "bob", BOB).await);
+    state.reload_logins();
+    assert!(can_log_in(&app, "bob", BOB).await);
+
+    // Revoking: delete the file, reload; the others keep working.
+    std::fs::remove_file(dir.join("alice")).unwrap();
+    state.reload_logins();
+    assert!(!can_log_in(&app, "alice", ALICE).await);
+    assert!(can_log_in(&app, "bob", BOB).await);
+    assert!(can_log_in(&app, USER, PASSWORD).await);
+}
+
+#[tokio::test]
+async fn missing_people_folder_leaves_the_users() {
+    let state = AppState::new(config(Some(Path::new("/nonexistent/people")))).unwrap();
+    let app = router(state);
+    assert!(can_log_in(&app, USER, PASSWORD).await);
+}
+
+#[test]
+fn settings_need_users_or_a_people_folder() {
+    let dir = common::scratch("logins-settings");
+    let write = |name: &str, extra: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("listen = \"127.0.0.1:0\"\nlibraries = [\"/srv/music\"]\ncache = \"/tmp/c\"\n{extra}")).unwrap();
+        path
+    };
+    assert!(Config::load(&write("none.toml", "")).is_err());
+    let people_only = Config::load(&write("people.toml", "people = \"/etc/localbeat/people\"\n")).unwrap();
+    assert!(people_only.users.is_empty());
+    assert!(Config::load(&write("user.toml", "[[user]]\nname = \"dev\"\npassword = \"x\"\n")).is_ok());
+}
+
+#[test]
+fn names() {
+    for good in ["my-phone", "son", "a", "x1-2", "0abc"] {
+        assert!(valid_name(good), "{good}");
+    }
+    for bad in ["", "Jim", "-jim", "jim pixel", "jim.pixel", "jim/../x", &"a".repeat(32)] {
+        assert!(!valid_name(bad), "{bad}");
+    }
+}

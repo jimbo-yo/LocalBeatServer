@@ -21,7 +21,12 @@ cache = "/var/cache/localbeat"
 # How often to look for new or changed files, in minutes.
 rescan_minutes = 10
 
-# One per person.
-[[user]]
-name = "jim"
-password = "change me"
+# Per-person logins: one file per person in this folder, written by
+# localbeat-people (sudo localbeat-people add NAME / login NAME / remove NAME);
+# read again on: sudo systemctl reload localbeat-server
+people = "/etc/localbeat/people"
+
+# Logins written here instead, e.g. a shared one for testing:
+# [[user]]
+# name = "dev"
+# password = "change me"

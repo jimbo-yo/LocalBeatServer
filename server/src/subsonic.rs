@@ -94,7 +94,8 @@ pub fn url_decode(s: &str) -> String {
 /// Subsonic auth: `t = md5(password + s)`, or `p` (plain, or `enc:` + hex).
 pub fn authenticate(state: &AppState, p: &HashMap<String, String>) -> Result<(), Response> {
     let Some(user) = p.get("u") else { return Err(error(code::MISSING_PARAM, "Missing parameter: u")) };
-    let Some(account) = state.config.users.iter().find(|a| &a.name == user) else {
+    let logins = state.logins.read().unwrap().clone();
+    let Some(account) = logins.iter().find(|a| &a.name == user) else {
         return Err(error(code::WRONG_AUTH, "Wrong username or password"));
     };
     let good = if let (Some(t), Some(s)) = (p.get("t"), p.get("s")) {

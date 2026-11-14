@@ -17,6 +17,8 @@ use std::sync::{Arc, RwLock};
 
 pub struct AppState {
     pub config: config::Config,
+    /// Who can log in; replaced by [AppState::reload_logins].
+    pub logins: RwLock<Arc<Vec<config::User>>>,
     pub catalogue: RwLock<Arc<Catalogue>>,
     pub converter: Arc<opus::Converter>,
     converting: AtomicBool,
@@ -26,13 +28,30 @@ impl AppState {
     /// An empty catalogue until the first [rescan].
     pub fn new(config: config::Config) -> Result<Arc<AppState>> {
         let converter = Arc::new(opus::Converter::new(&config.cache, config.workers())?);
+        let logins = config.logins();
+        tracing::info!("logins: {}", names(&logins));
         Ok(Arc::new(AppState {
+            logins: RwLock::new(Arc::new(logins)),
             catalogue: RwLock::new(Arc::new(Catalogue::default())),
             converter,
             converting: AtomicBool::new(false),
             config,
         }))
     }
+
+    /// Reads the logins again (the people folder may have changed).
+    pub fn reload_logins(&self) {
+        let logins = self.config.logins();
+        tracing::info!("logins reloaded: {}", names(&logins));
+        *self.logins.write().unwrap() = Arc::new(logins);
+    }
+}
+
+fn names(logins: &[config::User]) -> String {
+    if logins.is_empty() {
+        return "none".into();
+    }
+    logins.iter().map(|u| u.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
 pub fn router(state: Arc<AppState>) -> Router {

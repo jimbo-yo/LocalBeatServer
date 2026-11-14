@@ -18,6 +18,8 @@ User=localbeat
 Group=localbeat
 ExecStart=/usr/local/bin/localbeat-server /etc/localbeat/server.toml
 Environment=RUST_LOG=info,lofty=error
+# Reload = read the logins again (people folder), no restart.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 

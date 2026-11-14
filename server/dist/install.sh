@@ -54,6 +54,8 @@ install -Dm644 "$here/localbeat-server.service" /etc/systemd/system/localbeat-se
 
 new_config=no
 install -d -m750 -o root -g localbeat /etc/localbeat
+# Per-person logins (localbeat-people writes them; settings: people = "...").
+install -d -m750 -o root -g localbeat /etc/localbeat/people
 if [[ -n $config ]]; then
     install -m640 -o root -g localbeat "$config" /etc/localbeat/server.toml
 elif [[ ! -e /etc/localbeat/server.toml ]]; then

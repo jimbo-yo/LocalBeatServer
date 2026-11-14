@@ -67,7 +67,8 @@ here, update that note too (and the other way round).
     phones added with **`sudo localbeat-people add NAME [--endpoint HOST]`**
     (also `remove`, `list`): next free 10.8.0.N, preshared key, `wg
     syncconf`, the phone's config shown once as a QR code, its private key
-    never on disk. Endpoint kept in /etc/localbeat/wireguard-endpoint (now
+    never on disk. Also the person's LocalBeat login (see "Logins" below).
+    Endpoint kept in /etc/localbeat/wireguard-endpoint (now
     `vpn.example.com`). People: `my-phone` 10.8.0.2.
   - The server listens on 0.0.0.0:4533; firewalld lets 4533 in from
     192.168.1.0/24 and 10.8.0.0/24 only; the router forwards only UDP 51820.
@@ -215,6 +216,26 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   revocable tokens and `add-person`, Windows service, LAN
   discovery, the admin page (see "Installing and onboarding")
 
+## Logins (built 2026-11-13)
+
+- One login per person: a random 24-character secret in
+  `/etc/localbeat/people/NAME` (root:localbeat 640), settings `people =
+  "/etc/localbeat/people"`. The server reads the folder at start and on
+  SIGHUP (`systemctl reload localbeat-server`, the unit's ExecReload), so
+  adding or revoking needs no restart. `[[user]]` in the settings still
+  works (the shared `dev` login, until everyone has their own) and wins over
+  a people file of the same name. Bad names, secrets under 16 characters and
+  hidden files are skipped with a warning. Tests: `tests/logins.rs`
+- `localbeat-people add NAME` makes the WireGuard peer *and* the login and
+  shows two QR codes (1: WireGuard config; 2: the
+  `localbeat://connect?server=http%3A%2F%2F10.8.0.1%3A4533&user=NAME&secret=…`
+  link, also printed as text to type in); `login NAME` gives a new secret
+  (old one stops working; WireGuard keys kept; also for home-only people
+  without a tunnel); `remove NAME` deletes both; `list` shows both
+- Subsonic token auth (md5(secret + salt)) needs the secret on the server,
+  hence a random secret rather than a chosen password. LocalBeat doesn't
+  handle the `localbeat://connect` link yet (LocalBeat side, to do)
+
 ## Installing and onboarding (decided 2026-11-09)
 
 **Runs as a normal background program, no containers** (user: "the less the
@@ -296,8 +317,8 @@ access from outside.
 - Backups of the library disk.
 - Encode speed on the Mac Mini: ~77 songs/min with 7 workers (first full
   conversion, 2026-11-13); try workers = 4 (physical cores) for heat.
-- LocalBeat login/token: what the `localbeat://connect` link carries, and
-  how tokens are made and revoked on the server.
+- LocalBeat side: handle the `localbeat://connect?server=…&user=…&secret=…`
+  link (decided format, see Logins).
 
 ## The LocalBeat mark (shared by the suite)
 

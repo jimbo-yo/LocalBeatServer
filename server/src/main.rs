@@ -22,6 +22,17 @@ async fn main() -> Result<()> {
         }
     });
 
+    // SIGHUP (systemctl reload): read the logins again.
+    tokio::spawn({
+        let state = state.clone();
+        async move {
+            let Ok(mut hangup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else { return };
+            while hangup.recv().await.is_some() {
+                state.reload_logins();
+            }
+        }
+    });
+
     let listener = tokio::net::TcpListener::bind(state.config.listen).await?;
     tracing::info!("listening on http://{}", state.config.listen);
     axum::serve(listener, router(state)).await?;

@@ -58,6 +58,7 @@ pub fn server_over(root: &Path, name: &str) -> Server {
         workers: Some(2),
         rescan_minutes: 10,
         users: vec![User { name: USER.into(), password: PASSWORD.into() }],
+        people: None,
     };
     let state = AppState::new(config).unwrap();
     let cat = library::scan(&state.config.libraries, None);
