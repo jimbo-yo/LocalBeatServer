@@ -236,6 +236,36 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   hence a random secret rather than a chosen password. LocalBeat opens the
   `localbeat://connect` link since 0.9.5 (Connected edition; asks first)
 
+## Writers: computers that push rips (built 2026-11-14)
+
+- **`host/localbeat-writers add NAME [KEY.pub]`** (also `remove`, `list`),
+  run as the music owner **without sudo** (installed to /usr/local/bin by
+  setup.sh, which also installs `rsync-rrsync`): one line per computer in
+  musicuser's authorized_keys, `restrict,from="192.168.1.0/24",command="/usr/bin/rrsync
+  -munge -no-del /srv/music" KEY localbeat-writer:NAME`. Test:
+  `host/test-writers.sh` (anywhere, scratch file). For LocalBeat Studio:
+  CDRipPipeline `docs/server-library.md`
+- Writers: `my-laptop` (Fedora laptop, key `~/.ssh/localbeat-studio`, no
+  passphrase so Studio can push unattended)
+- Checked on the Mac 2026-11-14 with that key: rsync into /srv/music works
+  (needs `--mkpath` for new folders; `--chmod=D755,F644` so the server can
+  read); commands refused ("does not run rsync"); `..` refused; absolute
+  paths land under /srv/music; `--delete` and `--remove-source-files`
+  refused; port forwarding "administratively prohibited"; `--checksum
+  --dry-run` lists nothing for an identical album (Studio's verify step).
+  Not tested: from the tunnel (the laptop has no peer yet; the firewall and
+  from= both refuse it)
+- Fedora 45's rrsync (rsync 3.5) spells it **`-munge`**, not `-munge-links`;
+  an unknown option makes rrsync refuse every call. The Mac's
+  /usr/local/bin/localbeat-writers still has the old spelling until
+  setup.sh runs again (the my-laptop line was fixed by hand; backup
+  ~/.ssh/authorized_keys.bak-writers)
+- `startScan` / `getScanStatus` (standard Subsonic, any login): a scan
+  now instead of the 10-minute rescan; a scan asked for during one runs
+  after it (`rescan` loops on `scan_again`). Tests in `tests/api.rs`. On
+  the Mac since 2026-11-14 but not called there yet (needs a login for the
+  laptop: step 3 of the Studio plan)
+
 ## Admin page (built 2026-11-13)
 
 - **`host/localbeat-admin`** (Python 3, standard library only): HTTPS on
