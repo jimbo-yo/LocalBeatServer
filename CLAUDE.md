@@ -53,11 +53,34 @@ here, update that note too (and the other way round).
   Fan: read 0 RPM after the SSD swap (cable); fixed 2026-11-13, ~1800 RPM
   at idle, CPU 47 °C idle (`sensors`; fan in
   /sys/devices/platform/applesmc.768/hwmon/hwmon*/fan1_input)
-- **Remote access: WireGuard, never open SSH.** UDP 51820 port-forwarded on
-  the user's Fios router (public IPv4, 200/200 Mbps). Server tunnel address
-  10.8.0.1/24; one peer (key) per phone; split tunnel on the phones
-  (`AllowedIPs = 10.8.0.1/32`, LocalBeat only). The music service binds to
-  10.8.0.1 only, backed by nftables. Configs: `docs/wireguard.md`.
+- **Remote access: WireGuard, never open SSH.** Working from mobile data
+  since 2026-11-13. Server tunnel address 10.8.0.1/24; one peer (key) per
+  phone; split tunnel on the phones (`AllowedIPs = 10.8.0.1/32`, LocalBeat
+  only). Configs: `docs/wireguard.md`.
+  - Router: an **ASUS RT-AX55** (firmware 3.0.0.4.386_53370; reset to
+    factory 2026-11-13, new admin password with the user), the Fios line
+    straight into it: public IPv4 203.0.113.10 on its WAN, no CGNAT, 200/200
+    Mbps. WAN → Virtual Server / Port Forwarding: UDP 51820 →
+    192.168.1.10:51820 (not the Firewall page: its inbound rules are
+    IPv6 only). The Mac's MAC for a DHCP reservation: 00:11:22:33:44:55.
+  - On the Mac: `wg-quick@wg0` and firewalld rules from `host/setup.sh`;
+    phones added with **`sudo localbeat-people add NAME [--endpoint HOST]`**
+    (also `remove`, `list`): next free 10.8.0.N, preshared key, `wg
+    syncconf`, the phone's config shown once as a QR code, its private key
+    never on disk. Endpoint kept in /etc/localbeat/wireguard-endpoint (now
+    the IP; the Route 53 name later). People: `my-phone` 10.8.0.2.
+  - The server listens on 0.0.0.0:4533; firewalld lets 4533 in from
+    192.168.1.0/24 and 10.8.0.0/24 only; the router forwards only UDP 51820.
+  - Lessons: WireGuard sends nothing until an app sends to 10.8.0.1 through
+    the tunnel (the toggle being on proves nothing; LocalBeat's address must
+    be `http://10.8.0.1:4533` and the app included). Quick test from the
+    phone: tunnel for all apps, browser at `http://10.8.0.1:4533/rest/ping`
+    (a login error = the tunnel works). Without root on the Mac, the tunnel's
+    traffic counters are readable: /sys/class/net/wg0/statistics/rx_packets.
+  - **At home the tunnel doesn't work**: the ASUS doesn't loop the public
+    address back inside (tested), so on home Wi-Fi LocalBeat needs
+    `http://192.168.1.10:4533`. LocalBeat should know both addresses (home
+    first, tunnel as fallback); fits the planned mDNS discovery
 - **Dynamic DNS via AWS Route 53** (the user works with AWS): a job on the Pi
   updates an A record when the Fios IP changes, using an IAM user allowed to
   change only that record.
@@ -265,8 +288,6 @@ server in (copy library + Opus cache, measure encode speed), WireGuard +
 - Backups of the library disk.
 - Encode speed on the Mac Mini: ~77 songs/min with 7 workers (first full
   conversion, 2026-11-13); try workers = 4 (physical cores) for heat.
-- `listen` on several addresses: LAN (for mDNS discovery at home) and the
-  tunnel (10.8.0.1), each firewalled to its own network.
 - LocalBeat login/token: what the `localbeat://connect` link carries, and
   how tokens are made and revoked on the server.
 
