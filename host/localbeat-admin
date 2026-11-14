@@ -238,7 +238,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
+        # same-origin: "no-referrer" makes browsers send "Origin: null" on this
+        # page's own forms, which the origin check below then refuses.
+        self.send_header("Referrer-Policy", "same-origin")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'")
@@ -284,11 +286,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         host = self.headers.get("Host", "")
         if origin is not None and urllib.parse.urlsplit(origin).netloc != host:
-            self.send(403, page("Refused", "<p>That request didn't come from this page.</p>"))
+            log(f"refused a form from origin {origin!r} (page {host!r}, from {self.client_address[0]})")
+            self.send(403, page("Refused", '<p>That request didn\'t come from this page. <a href="/">Back</a></p>'))
             return
         length = min(int(self.headers.get("Content-Length") or 0), 4096)
         fields = urllib.parse.parse_qs(self.rfile.read(length).decode(errors="replace"))
         if not hmac.compare_digest(fields.get("csrf", [""])[0], CSRF):
+            log(f"refused a form with an old or missing token (from {self.client_address[0]})")
             self.send(403, home_page(error="The page was out of date (the admin service restarted?). Try again."))
             return
         name = fields.get("name", [""])[0].strip()
@@ -300,6 +304,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/add":
             ok, out = people("add", name, "--json")
             if not ok:
+                log(f"add {name} failed: {out}")
                 self.send(400, home_page(error=out))
                 return
             log(f"added {name} (from {who})")
@@ -307,6 +312,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/login":
             ok, out = people("login", name, "--json")
             if not ok:
+                log(f"login {name} failed: {out}")
                 self.send(400, home_page(error=out))
                 return
             log(f"new login for {name} (from {who})")
@@ -314,6 +320,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/remove":
             ok, out = people("remove", name)
             if not ok:
+                log(f"remove {name} failed: {out}")
                 self.send(400, home_page(error=out))
                 return
             log(f"removed {name} (from {who})")

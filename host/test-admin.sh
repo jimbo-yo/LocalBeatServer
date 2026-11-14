@@ -32,6 +32,8 @@ check "add alice" "$(c "${A[@]}" -H "Origin: $U" -d "csrf=$tok&name=alice" $U/ad
 check "two QR codes" "$(grep -o '<svg' body | wc -l)" 2
 check "secret shown = secret saved" "$(grep -c "$(cat people/alice)" body)" 1
 check "no-store" "$(curl -sk -D - -o /dev/null "${A[@]}" $U/ | grep -ci 'cache-control: no-store')" 1
+check "referrer policy keeps the Origin" "$(curl -sk -D - -o /dev/null "${A[@]}" $U/ | grep -ci 'referrer-policy: same-origin')" 1
+check "Origin: null -> 403" "$(c "${A[@]}" -H 'Origin: null' -d "csrf=$tok&name=zed" $U/add)" 403
 check "add alice again -> error" "$(c "${A[@]}" -d "csrf=$tok&name=alice" $U/add)" 400
 check "  says already there" "$(grep -c 'already there' body)" 1
 c "${A[@]}" $U/ >/dev/null
