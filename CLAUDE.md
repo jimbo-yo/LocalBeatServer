@@ -77,10 +77,13 @@ here, update that note too (and the other way round).
     phone: tunnel for all apps, browser at `http://10.8.0.1:4533/rest/ping`
     (a login error = the tunnel works). Without root on the Mac, the tunnel's
     traffic counters are readable: /sys/class/net/wg0/statistics/rx_packets.
-  - **At home the tunnel doesn't work**: the ASUS doesn't loop the public
-    address back inside (tested), so on home Wi-Fi LocalBeat needs
-    `http://192.168.1.10:4533`. LocalBeat should know both addresses (home
-    first, tunnel as fallback); fits the planned mDNS discovery
+  - **One address everywhere: `http://10.8.0.1:4533` with the tunnel on.**
+    At home the ASUS loops the public address back inside (NAT loopback:
+    `wg show` shows the phone's endpoint as 192.168.1.1), so the tunnel
+    works on home Wi-Fi too; LocalBeat needs no second address. (A laptop
+    test sending to the public address seemed to show no loopback; it most
+    likely ran before the forward was saved.) The LAN address
+    (192.168.1.10:4533) still works at home without the tunnel
 - **Dynamic DNS via AWS Route 53** (the user works with AWS): a job on the Pi
   updates an A record when the Fios IP changes, using an IAM user allowed to
   change only that record.
