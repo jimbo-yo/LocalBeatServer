@@ -68,7 +68,7 @@ here, update that note too (and the other way round).
     (also `remove`, `list`): next free 10.8.0.N, preshared key, `wg
     syncconf`, the phone's config shown once as a QR code, its private key
     never on disk. Endpoint kept in /etc/localbeat/wireguard-endpoint (now
-    the IP; the Route 53 name later). People: `my-phone` 10.8.0.2.
+    `vpn.example.com`). People: `my-phone` 10.8.0.2.
   - The server listens on 0.0.0.0:4533; firewalld lets 4533 in from
     192.168.1.0/24 and 10.8.0.0/24 only; the router forwards only UDP 51820.
   - Lessons: WireGuard sends nothing until an app sends to 10.8.0.1 through
@@ -84,9 +84,13 @@ here, update that note too (and the other way round).
     test sending to the public address seemed to show no loopback; it most
     likely ran before the forward was saved.) The LAN address
     (192.168.1.10:4533) still works at home without the tunnel
-- **Dynamic DNS via AWS Route 53** (the user works with AWS): a job on the Pi
-  updates an A record when the Fios IP changes, using an IAM user allowed to
-  change only that record.
+- **Dynamic DNS: the ASUS router's own** (decided 2026-11-13, replacing the
+  Route 53 plan: free, and the user uses AWS at work, not at home). Name
+  **`vpn.example.com`**, kept up to date by the router itself (WAN →
+  DDNS, server WWW.ASUS.COM); nothing runs on the Mac. Trade-offs: depends
+  on ASUS and this router (a new router brand = a new name and new phone
+  endpoints); ASUS learns the home's public IP. Phones look the name up when
+  the tunnel starts: after an IP change, turn the tunnel off and on once
 - **Library:** FLAC only, the master copies, pushed from the laptop by
   CDRipPipeline (LocalBeat Studio, formerly ripshelf) over SSH on the LAN. No stored Opus copies.
 - **Opus on demand:** made when the phone asks for a song, with
@@ -282,7 +286,8 @@ Build and test plan: **`docs/plan.md`** (rewritten 2026-11-11 for the Mac
 Mini). Done: tests, laptop rehearsal. Next: the Mac's base system
 (`host/setup.sh`: plain idempotent scripts, no Ansible), then moving the
 server in (copy library + Opus cache, measure encode speed), WireGuard +
-`add-person`, Route 53, push from LocalBeat Studio, access from outside.
+`add-person`, dynamic DNS (done: the router's), push from LocalBeat Studio,
+access from outside.
 
 ## Open questions
 
