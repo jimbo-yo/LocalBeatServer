@@ -285,6 +285,26 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   the password exists. Test: `host/test-admin.sh` on the Mac (24 checks, no
   root, scratch files)
 
+## Joining from LocalBeat Studio (built 2026-11-16, not yet on the Mac)
+
+Design and protocol: CDRipPipeline **`docs/joining.md`**. Studio's Settings
+page sends `POST /join` to the admin page (no admin password, home network
+only) with the computer's own public keys (WireGuard; for an admin also an
+ssh-ed25519 key) and shows a code; the page's "Waiting to join" card shows
+the same code with Approve / Approve as listener / Deny. Approve runs
+`localbeat-people add NAME --public-key KEY --json` (new option: no private
+key made here; the JSON now has a `tunnel` object) and, for an admin,
+`localbeat-writers add NAME` as the music's owner via `setpriv`; Studio
+fetches the answer (`GET /join/ID`, bearer token) including the host key to
+pin, then confirms with `DELETE`. Requests: `/etc/localbeat/requests/`
+(root 600, token stored hashed), an hour each, at most 5 waiting. Removing
+a person on the page also removes their writer key; the people table has a
+"Sends rips" column. The admin unit now has `ProtectHome=tmpfs` +
+`BindPaths=<owner>/.ssh` and CAP_SETUID/CAP_SETGID (setup.sh). Tests:
+`host/test-admin.sh` (join section; `D=path/to/host` to run outside
+~/localbeat; needs wg, openssl, qrencode). To do on the Mac: copy host/,
+run setup.sh, run test-admin.sh.
+
 ## Installing and onboarding (decided 2026-11-09)
 
 **Runs as a normal background program, no containers** (user: "the less the

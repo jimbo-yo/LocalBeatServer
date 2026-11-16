@@ -209,6 +209,11 @@ step "Admin page (add and remove people from a browser)"
 # certificate (the browser warns once), an admin password.
 [[ -f $HERE/localbeat-admin ]] || { echo "localbeat-admin not found next to setup.sh" >&2; exit 1; }
 lan_ip=$(ip -o -4 addr show dev "$iface" | awk '{print $4; exit}' | cut -d/ -f1)
+# Approving an admin computer adds its key with localbeat-writers, as the
+# music's owner, in their ~/.ssh: the only part of /home the page can see.
+music_owner=$(stat -c %U /srv/music)
+owner_ssh=$(getent passwd "$music_owner" | cut -d: -f6)/.ssh
+install -d -m700 -o "$music_owner" -g "$(id -gn "$music_owner")" "$owner_ssh"
 restart=no
 if ! cmp -s "$HERE/localbeat-admin" /usr/local/sbin/localbeat-admin; then
     install -m755 "$HERE/localbeat-admin" /usr/local/sbin/localbeat-admin
@@ -240,13 +245,16 @@ ExecStart=/usr/local/sbin/localbeat-admin serve --listen $lan_ip:$ADMIN_PORT
 Restart=on-failure
 RestartSec=5
 # Root, because adding a person changes WireGuard (via localbeat-people);
-# writable: WireGuard's and LocalBeat's settings only.
+# writable: WireGuard's and LocalBeat's settings (join requests in
+# /etc/localbeat/requests), and the music owner's ~/.ssh, where approving an
+# admin computer adds its key (localbeat-writers, run as that owner).
 ProtectSystem=strict
 ReadWritePaths=/etc/wireguard /etc/localbeat
-ProtectHome=yes
+ProtectHome=tmpfs
+BindPaths=$owner_ssh
 PrivateTmp=yes
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 ProtectKernelModules=yes
 ProtectControlGroups=yes

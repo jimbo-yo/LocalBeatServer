@@ -3,7 +3,7 @@
 # (key pair) for their phone and a login for LocalBeat. Installed by
 # host/setup.sh as /usr/local/sbin/localbeat-people.
 #
-#   sudo localbeat-people add NAME [--endpoint HOST] [--json]
+#   sudo localbeat-people add NAME [--endpoint HOST] [--public-key KEY] [--json]
 #   sudo localbeat-people login NAME [--json]
 #   sudo localbeat-people remove NAME
 #   sudo localbeat-people list [--tsv]
@@ -16,6 +16,9 @@
 #      remove the person and add them again.
 #   2. LocalBeat's settings, a localbeat://connect link (server, user,
 #      secret), opened with the phone's camera; also shown as text to type in.
+# --public-key: the device made its own WireGuard keys (LocalBeat Studio
+# joining through the admin page): only its public key is used, and the
+# config shown or printed has no PrivateKey line.
 # login: a new LocalBeat login for NAME (the old secret stops working), e.g.
 # for someone added before logins existed. Their WireGuard keys stay.
 # remove: deletes both; their phone can no longer connect or log in.
@@ -110,8 +113,8 @@ make_login() {
     server_enc=${server_enc//\//%2F}
     local link="localbeat://connect?server=$server_enc&user=$name&secret=$secret"
     if [[ -n $JSON ]]; then
-        printf '{"name": %s, "wireguard": %s, "link": %s, "server": %s, "secret": %s}\n' \
-            "$(json_str "$name")" "$(json_str "$WG_TEXT")" "$(json_str "$link")" \
+        printf '{"name": %s, "wireguard": %s, "tunnel": %s, "link": %s, "server": %s, "secret": %s}\n' \
+            "$(json_str "$name")" "$(json_str "$WG_TEXT")" "${TUNNEL_JSON:-null}" "$(json_str "$link")" \
             "$(json_str "$SERVER_URL")" "$(json_str "$secret")"
         return
     fi
@@ -166,8 +169,13 @@ cmd_list() {
 }
 
 cmd_add() {
-    local name=$1 endpoint=${2:-}
+    local name=$1 endpoint=${2:-} given_pub=${3:-}
     valid_name "$name"
+    if [[ -n $given_pub ]]; then
+        # A WireGuard public key: 32 bytes, base64 (44 characters, one '=').
+        [[ $given_pub =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]] || die "not a WireGuard public key"
+        grep -qE "^PublicKey *= *${given_pub//+/\\+}\$" "$WG_CONF" && die "that WireGuard key is already in use"
+    fi
     has_peer "$name" && die "$name is already there (remove them first to make new keys)"
 
     if [[ -n $endpoint ]]; then
@@ -185,8 +193,15 @@ cmd_add() {
     [[ -n $ip ]] || die "no free tunnel address left"
 
     local priv pub psk server_pub
-    priv=$(wg genkey)
-    pub=$(wg pubkey <<<"$priv")
+    if [[ -n $given_pub ]]; then
+        # The computer made its own keys (LocalBeat Studio): its private key
+        # never comes here, and the config below has none.
+        priv=""
+        pub=$given_pub
+    else
+        priv=$(wg genkey)
+        pub=$(wg pubkey <<<"$priv")
+    fi
     psk=$(wg genpsk)
     server_pub=$(grep -E '^PrivateKey' "$WG_CONF" | head -1 | sed 's/^PrivateKey *= *//' | wg pubkey)
 
@@ -194,8 +209,14 @@ cmd_add() {
         "$name" "$(date +%F)" "$pub" "$psk" "$ip" >>"$WG_CONF"
     sync_wg
 
-    WG_TEXT=$(printf '[Interface]\nAddress = %s/32\nPrivateKey = %s\n\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nEndpoint = %s:%s\nAllowedIPs = %s/32\n' \
-        "$ip" "$priv" "$server_pub" "$psk" "$endpoint" "$PORT" "$SERVER_IP")
+    local priv_line=""
+    [[ -n $priv ]] && priv_line="PrivateKey = $priv"$'\n'
+    WG_TEXT=$(printf '[Interface]\nAddress = %s/32\n%s\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nEndpoint = %s:%s\nAllowedIPs = %s/32\n' \
+        "$ip" "$priv_line" "$server_pub" "$psk" "$endpoint" "$PORT" "$SERVER_IP")
+    # The tunnel's parts, for --json (LocalBeat Studio builds its own config).
+    TUNNEL_JSON=$(printf '{"address": %s, "server_key": %s, "preshared_key": %s, "endpoint": %s, "allowed_ips": %s}' \
+        "$(json_str "$ip/32")" "$(json_str "$server_pub")" "$(json_str "$psk")" \
+        "$(json_str "$endpoint:$PORT")" "$(json_str "$SERVER_IP/32")")
     if [[ -n $JSON ]]; then
         make_login "$name"
         return
@@ -250,14 +271,16 @@ case ${1:-} in
         [[ $# -ge 2 ]] || usage
         name=$2; shift 2
         endpoint=""
+        public_key=""
         while (($#)); do
             case $1 in
                 --endpoint) endpoint=${2:?--endpoint HOST}; shift 2 ;;
+                --public-key) public_key=${2:?--public-key KEY}; shift 2 ;;
                 --json) JSON=1; shift ;;
                 *) usage ;;
             esac
         done
-        cmd_add "$name" "$endpoint"
+        cmd_add "$name" "$endpoint" "$public_key"
         ;;
     login)
         [[ $# -ge 2 ]] || usage

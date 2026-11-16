@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 # Tests localbeat-admin against a scratch localbeat-people setup, as a normal
 # user (no root, nothing real touched). Run on the Mac from ~/localbeat after
-# copying localbeat-admin and localbeat-people there: bash test-admin.sh
+# copying localbeat-admin, localbeat-people and localbeat-writers there:
+# bash test-admin.sh. Elsewhere: D=path/to/host bash host/test-admin.sh
+# (needs wg, openssl, qrencode, curl, ssh-keygen, python3).
 set -u
+D=${D:-$HOME/localbeat}
 T=$(mktemp -d); cd "$T"; umask 077
 printf "[Interface]\nAddress = 10.8.0.1/24\nListenPort = 51820\nPrivateKey = %s\n" "$(wg genkey)" > wg0.conf
 echo vpn.example.com > endpoint
+mkdir music
+ssh-keygen -q -t ed25519 -N '' -f hostkey
 export WG_CONF=$T/wg0.conf ENDPOINT_FILE=$T/endpoint PEOPLE_DIR=$T/people NO_SYNC=1
-export PEOPLE_CMD=~/localbeat/localbeat-people PASSWORD_FILE=$T/pw CERT=$T/c.crt KEY=$T/c.key
+export PEOPLE_CMD=$D/localbeat-people PASSWORD_FILE=$T/pw CERT=$T/c.crt KEY=$T/c.key
+export WRITERS_CMD=$D/localbeat-writers KEYS_FILE=$T/authorized_keys LAN=192.168.1.0/24 LIBRARY=$T/music \
+    RRSYNC=/bin/true MUSIC_DIR=$T/music HOST_KEY_FILE=$T/hostkey.pub REQUESTS_DIR=$T/requests
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=test \
     -keyout c.key -out c.crt 2>/dev/null
-python3 -I -c "import importlib.util as u, importlib.machinery as m; l=m.SourceFileLoader('a','$HOME/localbeat/localbeat-admin'); mod=u.module_from_spec(u.spec_from_loader('a',l)); l.exec_module(mod); open('$T/pw','w').write(mod.hash_password('correct horse')+chr(10))"
-python3 -I ~/localbeat/localbeat-admin serve --listen 127.0.0.1:18443 2>admin.log &
+python3 -I -c "import importlib.util as u, importlib.machinery as m; l=m.SourceFileLoader('a','$D/localbeat-admin'); mod=u.module_from_spec(u.spec_from_loader('a',l)); l.exec_module(mod); open('$T/pw','w').write(mod.hash_password('correct horse')+chr(10))"
+python3 -I "$D/localbeat-admin" serve --listen 127.0.0.1:18443 2>admin.log &
 PID=$!; sleep 1
 U=https://127.0.0.1:18443
 c() { curl -sk -o body -w "%{http_code}" "$@"; }
@@ -48,6 +55,69 @@ check "  peer gone" "$(grep -c 'person: alice' wg0.conf)" 0
 check "  login gone" "$([ -e people/alice ] && echo yes || echo no)" no
 check "unknown path" "$(c "${A[@]}" $U/nope)" 404
 check "plain HTTP refused" "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18443/ 2>/dev/null)" 000
+
+# ---- joining from LocalBeat Studio ----
+j() { python3 -I -c "import json,sys; d=json.load(open('body')); print(eval(sys.argv[1]))" "$1"; }
+J=(-H 'Content-Type: application/json')
+join() { c "${J[@]}" -d "$1" $U/join; }
+wgpub() { wg genkey | wg pubkey; }
+ssh-keygen -q -t ed25519 -N '' -C studio -f studio
+SSHPUB=$(cat studio.pub)
+WG1=$(wgpub)
+check "join: not JSON -> 415" "$(c -d 'name=x' $U/join)" 415
+check "join: bad name -> 400" "$(join '{"name":"Bad Name","role":"listener","wireguard_key":"'$WG1'"}')" 400
+check "join: bad key -> 400" "$(join '{"name":"carol","role":"listener","wireguard_key":"nope"}')" 400
+check "join: admin needs an SSH key" "$(join '{"name":"dave","role":"admin","wireguard_key":"'$WG1'"}')" 400
+check "join: listener carol" "$(join '{"name":"carol","role":"listener","computer":"carol-pc (Windows)","wireguard_key":"'$WG1'"}')" 201
+CID=$(j 'd["id"]'); CTOK=$(j 'd["token"]'); CCODE=$(j 'd["code"]')
+check "  code looks like ABC-DEF" "$(echo "$CCODE" | grep -cE '^[A-Z0-9]{3}-[A-Z0-9]{3}$')" 1
+check "  request file private" "$(stat -c %a requests/$CID.json)" 600
+check "  token not stored" "$(grep -c "$CTOK" requests/$CID.json)" 0
+check "status without token -> 404" "$(c $U/join/$CID)" 404
+check "status, wrong token -> 404" "$(c -H 'Authorization: Bearer nope' $U/join/$CID)" 404
+check "status: waiting" "$(c -H "Authorization: Bearer $CTOK" $U/join/$CID; j 'd["state"]')" "200waiting"
+check "same name again -> 409" "$(join '{"name":"carol","role":"listener","wireguard_key":"'$(wgpub)'"}')" 409
+check "join: admin dave" "$(join '{"name":"dave","role":"admin","computer":"surface","wireguard_key":"'$(wgpub)'","ssh_key":"'"$SSHPUB"'"}')" 201
+DID=$(j 'd["id"]'); DTOK=$(j 'd["token"]')
+check "join: admin erin" "$(join '{"name":"erin","role":"admin","wireguard_key":"'$(wgpub)'","ssh_key":"'"$SSHPUB"'"}')" 201
+EID=$(j 'd["id"]'); ETOK=$(j 'd["token"]')
+check "join: frank (to deny)" "$(join '{"name":"frank","role":"listener","wireguard_key":"'$(wgpub)'"}')" 201
+FID=$(j 'd["id"]'); FTOK=$(j 'd["token"]')
+for n in g1 g2; do join '{"name":"'$n'","role":"listener","wireguard_key":"'$(wgpub)'"}' >/dev/null; done
+check "6th waiting -> 429" "$(join '{"name":"h1","role":"listener","wireguard_key":"'$(wgpub)'"}')" 429
+c "${A[@]}" $U/ >/dev/null
+check "page shows the requests with their codes" "$(grep -c "$CCODE" body)" 1
+check "  admin request offers Approve as listener" "$(grep -o 'Approve as listener' body | wc -l)" 2
+check "approve: wrong id -> 400" "$(c "${A[@]}" -d "csrf=$tok&name=carol&id=0000000000000000" $U/approve)" 400
+check "approve carol" "$(c "${A[@]}" -d "csrf=$tok&name=carol&id=$CID" $U/approve)" 200
+check "  her key in wg0.conf" "$(grep -cF "PublicKey = $WG1" wg0.conf)" 1
+check "  no private key made here" "$(grep -c 'PrivateKey' wg0.conf)" 1
+check "status: approved" "$(c -H "Authorization: Bearer $CTOK" $U/join/$CID; j 'd["state"]')" "200approved"
+check "  tunnel address" "$(j 'd["tunnel"]["address"]')" "10.8.0.2/32"
+check "  endpoint" "$(j 'd["tunnel"]["endpoint"]')" "vpn.example.com:51820"
+check "  login = saved secret" "$(j 'd["music"]["secret"]')" "$(cat people/carol)"
+check "  a listener gets no writer" "$(j '"writer" in d')" False
+check "  approving again -> 400" "$(c "${A[@]}" -d "csrf=$tok&name=carol&id=$CID" $U/approve)" 400
+check "confirm (DELETE)" "$(c -X DELETE -H "Authorization: Bearer $CTOK" $U/join/$CID)" 204
+check "  then gone" "$(c -H "Authorization: Bearer $CTOK" $U/join/$CID)" 404
+check "approve dave (admin)" "$(c "${A[@]}" -d "csrf=$tok&name=dave&id=$DID" $U/approve)" 200
+check "  writer key added" "$(grep -c 'localbeat-writer:dave$' authorized_keys)" 1
+check "  limited to rsync" "$(grep 'localbeat-writer:dave$' authorized_keys | grep -c '^restrict,from="192.168.1.0/24",command="/bin/true -munge -no-del')" 1
+c -H "Authorization: Bearer $DTOK" $U/join/$DID >/dev/null
+check "  answer has the writer" "$(j 'd["role"] + " " + d["writer"]["host"]')" "admin 127.0.0.1"
+check "  and the host key to pin" "$(j 'd["writer"]["known_hosts"].split()[1]')" ssh-ed25519
+c "${A[@]}" $U/ >/dev/null
+check "  listed as sending rips" "$(grep -c '<td>admin</td>' body)" 1
+check "approve erin as listener" "$(c "${A[@]}" -d "csrf=$tok&name=erin&id=$EID&as=listener" $U/approve)" 200
+check "  no writer key" "$(grep -c 'localbeat-writer:erin$' authorized_keys)" 0
+c -H "Authorization: Bearer $ETOK" $U/join/$EID >/dev/null
+check "  answer says listener" "$(j 'd["role"]')" listener
+check "deny frank" "$(c "${A[@]}" -d "csrf=$tok&name=frank&id=$FID" $U/deny)" 200
+check "  status: denied" "$(c -H "Authorization: Bearer $FTOK" $U/join/$FID; j 'd["state"]')" "200denied"
+check "  not added" "$(grep -c 'person: frank' wg0.conf)" 0
+check "taken name -> 409" "$(join '{"name":"dave","role":"listener","wireguard_key":"'$(wgpub)'"}')" 409
+check "removing dave drops his writer key" "$(c "${A[@]}" -d "csrf=$tok&name=dave" $U/remove)" 303
+check "  key gone" "$(grep -c 'localbeat-writer:dave$' authorized_keys)" 0
 kill $PID
 echo "--- admin log:"; cat admin.log
 echo "passed $pass, failed $fail"
