@@ -297,7 +297,9 @@ order of work for the whole suite). Decided by the user 2026-11-17:
   my-linux-pc`, read with the logins at start and on SIGHUP) says whose.
   A login not listed is a user of its own. Playlists belong to the user, so
   all their devices see and edit the same ones. Step 1b (built 2026-11-17,
-  branch `devices`, not yet on the Mac: copy host/, run setup.sh):
+  branch `devices`; on the Mac since 2026-11-17: host/ copied to
+  ~/localbeat, old scripts in ~/localbeat/backup-20261117, test-admin.sh
+  87/87 there, setup.sh run):
   `localbeat-people add DEVICE --user NAME`, `localbeat-people user DEVICE
   NAME`, `remove` drops the device from the file, `list` shows the user
   (TSV column 5); the admin page's Approve has a "whose device?" box (Studio
