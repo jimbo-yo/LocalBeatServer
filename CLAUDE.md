@@ -285,7 +285,7 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   the password exists. Test: `host/test-admin.sh` on the Mac (24 checks, no
   root, scratch files)
 
-## Users, devices and playlists (built 2026-11-17, branch `playlists`, not yet on the Mac)
+## Users, devices and playlists (built 2026-11-17, branch `playlists`; on the Mac since 2026-11-17)
 
 Design: LocalBeat **`docs/control.md`** (AI control and playlists; the
 order of work for the whole suite). Decided by the user 2026-11-17:
@@ -319,9 +319,15 @@ order of work for the whole suite). Decided by the user 2026-11-17:
 - Code `src/playlists.rs` (store, lookup), handlers in `subsonic.rs`.
   Tests `tests/playlists.rs` (devices of one user, sharing, editing,
   formPost, restarts, renamed / replaced / vanished songs, users file)
-- To put on the Mac: build, `dist/install.sh`, add `users` and `playlists`
-  to /etc/localbeat/server.toml, write /etc/localbeat/users, restart.
-  Ask first
+- On the Mac 2026-11-17: built in WSL Fedora 45 (same glibc as the Mac),
+  staged in ~/localbeat (old binary kept as `localbeat-server.prev-20261117`),
+  installed by a one-off `~/localbeat/install-playlists.sh` (users file,
+  `users` + `playlists` added after `people` in server.toml, backup
+  `server.toml.bak-20261117`, install.sh). /etc/localbeat/users: `jim:
+  my-phone my-windows-pc my-linux-pc`. Checked from Windows over the tunnel
+  with my-windows-pc's login: extensions, getUsers (`jim`), create (owner
+  jim), update, get, delete. Not checked there: surviving a restart (the
+  tests cover it)
 
 ## Joining from LocalBeat Studio (built 2026-11-16, not yet on the Mac)
 
