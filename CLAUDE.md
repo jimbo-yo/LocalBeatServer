@@ -296,9 +296,13 @@ order of work for the whole suite). Decided by the user 2026-11-17:
   (`users = "/etc/localbeat/users"`, lines `jim: my-phone my-windows-pc
   my-linux-pc`, read with the logins at start and on SIGHUP) says whose.
   A login not listed is a user of its own. Playlists belong to the user, so
-  all their devices see and edit the same ones. To do (step 1b):
-  `localbeat-people add DEVICE --user NAME`, "whose device?" on the admin
-  page's Approve, the Mac's users file.
+  all their devices see and edit the same ones. Step 1b (built 2026-11-17,
+  branch `devices`, not yet on the Mac: copy host/, run setup.sh):
+  `localbeat-people add DEVICE --user NAME`, `localbeat-people user DEVICE
+  NAME`, `remove` drops the device from the file, `list` shows the user
+  (TSV column 5); the admin page's Approve has a "whose device?" box (Studio
+  may suggest one: join request `user`), the people table a User column to
+  change it (`/user`). Tests in `host/test-admin.sh` (87 checks).
 - **Sharing:** the owner shares with named users (`sharedWith`) or everyone
   (`public`); they see and play it, only the owner changes it (error 50).
 - Calls: `getPlaylists`, `getPlaylist`, `createPlaylist` (with

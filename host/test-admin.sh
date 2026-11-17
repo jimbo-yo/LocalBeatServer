@@ -11,7 +11,7 @@ printf "[Interface]\nAddress = 10.8.0.1/24\nListenPort = 51820\nPrivateKey = %s\
 echo vpn.example.com > endpoint
 mkdir music
 ssh-keygen -q -t ed25519 -N '' -f hostkey
-export WG_CONF=$T/wg0.conf ENDPOINT_FILE=$T/endpoint PEOPLE_DIR=$T/people NO_SYNC=1
+export WG_CONF=$T/wg0.conf ENDPOINT_FILE=$T/endpoint PEOPLE_DIR=$T/people USERS_FILE=$T/users NO_SYNC=1
 export PEOPLE_CMD=$D/localbeat-people PASSWORD_FILE=$T/pw CERT=$T/c.crt KEY=$T/c.key
 export WRITERS_CMD=$D/localbeat-writers KEYS_FILE=$T/authorized_keys LAN=192.168.1.0/24 LIBRARY=$T/music \
     RRSYNC=/bin/true MUSIC_DIR=$T/music HOST_KEY_FILE=$T/hostkey.pub REQUESTS_DIR=$T/requests
@@ -72,7 +72,7 @@ check "join: listener carol" "$(join '{"name":"carol","role":"listener","compute
 CID=$(j 'd["id"]'); CTOK=$(j 'd["token"]'); CCODE=$(j 'd["code"]')
 check "  code looks like ABC-DEF" "$(echo "$CCODE" | grep -cE '^[A-Z0-9]{3}-[A-Z0-9]{3}$')" 1
 check "  request file private" "$(stat -c %a requests/$CID.json)" 600
-check "  token not stored" "$(grep -c "$CTOK" requests/$CID.json)" 0
+check "  token not stored" "$(grep -cF -e "$CTOK" requests/$CID.json)" 0
 check "status without token -> 404" "$(c $U/join/$CID)" 404
 check "status, wrong token -> 404" "$(c -H 'Authorization: Bearer nope' $U/join/$CID)" 404
 check "status: waiting" "$(c -H "Authorization: Bearer $CTOK" $U/join/$CID; j 'd["state"]')" "200waiting"
@@ -89,13 +89,16 @@ c "${A[@]}" $U/ >/dev/null
 check "page shows the requests with their codes" "$(grep -c "$CCODE" body)" 1
 check "  admin request offers Approve as listener" "$(grep -o 'Approve as listener' body | wc -l)" 2
 check "approve: wrong id -> 400" "$(c "${A[@]}" -d "csrf=$tok&name=carol&id=0000000000000000" $U/approve)" 400
-check "approve carol" "$(c "${A[@]}" -d "csrf=$tok&name=carol&id=$CID" $U/approve)" 200
+check "approve: bad user -> 400" "$(c "${A[@]}" -d "csrf=$tok&name=carol&id=$CID&user=Bad%20User" $U/approve)" 400
+check "approve carol as jim's device" "$(c "${A[@]}" -d "csrf=$tok&name=carol&id=$CID&user=jim" $U/approve)" 200
+check "  users file: jim has carol" "$(grep -cx 'jim: carol' users)" 1
 check "  her key in wg0.conf" "$(grep -cF "PublicKey = $WG1" wg0.conf)" 1
 check "  no private key made here" "$(grep -c 'PrivateKey' wg0.conf)" 1
 check "status: approved" "$(c -H "Authorization: Bearer $CTOK" $U/join/$CID; j 'd["state"]')" "200approved"
 check "  tunnel address" "$(j 'd["tunnel"]["address"]')" "10.8.0.2/32"
 check "  endpoint" "$(j 'd["tunnel"]["endpoint"]')" "vpn.example.com:51820"
 check "  login = saved secret" "$(j 'd["music"]["secret"]')" "$(cat people/carol)"
+check "  answer says whose" "$(j 'd["user"]')" jim
 check "  a listener gets no writer" "$(j '"writer" in d')" False
 check "  approving again -> 400" "$(c "${A[@]}" -d "csrf=$tok&name=carol&id=$CID" $U/approve)" 400
 check "confirm (DELETE)" "$(c -X DELETE -H "Authorization: Bearer $CTOK" $U/join/$CID)" 204
@@ -112,12 +115,27 @@ check "approve erin as listener" "$(c "${A[@]}" -d "csrf=$tok&name=erin&id=$EID&
 check "  no writer key" "$(grep -c 'localbeat-writer:erin$' authorized_keys)" 0
 c -H "Authorization: Bearer $ETOK" $U/join/$EID >/dev/null
 check "  answer says listener" "$(j 'd["role"]')" listener
+check "erin is a user of her own" "$(grep -c erin users)" 0
+c "${A[@]}" $U/ >/dev/null
+check "page lists jim as a user to pick" "$(grep -c '<option value="jim">' body)" 1
+check "set erin as jim's device" "$(c "${A[@]}" -d "csrf=$tok&name=erin&user=jim" $U/user)" 200
+check "  users file: jim has carol and erin" "$(grep -cx 'jim: carol erin' users)" 1
+check "  move erin to sam" "$(c "${A[@]}" -d "csrf=$tok&name=erin&user=sam" $U/user)" 200
+check "  jim: carol; sam: erin" "$(grep -cx 'jim: carol' users)$(grep -cx 'sam: erin' users)" 11
+check "set user of no one -> 400" "$(c "${A[@]}" -d "csrf=$tok&name=nobody&user=jim" $U/user)" 400
+check "list --tsv has the user" "$("$D/localbeat-people" list --tsv | awk -F'\t' '$1=="erin"{print $5}')" sam
+check "join: a suggested user" "$(join '{"name":"gina","role":"listener","user":"jim","wireguard_key":"'$(wgpub)'"}')" 201
+check "join: bad suggested user -> 400" "$(join '{"name":"hal","role":"listener","user":"Not OK","wireguard_key":"'$(wgpub)'"}')" 400
+c "${A[@]}" $U/ >/dev/null
+check "  suggestion filled in" "$(grep -c 'name="user" value="jim" list="users" placeholder="whose' body)" 1
 check "deny frank" "$(c "${A[@]}" -d "csrf=$tok&name=frank&id=$FID" $U/deny)" 200
 check "  status: denied" "$(c -H "Authorization: Bearer $FTOK" $U/join/$FID; j 'd["state"]')" "200denied"
 check "  not added" "$(grep -c 'person: frank' wg0.conf)" 0
 check "taken name -> 409" "$(join '{"name":"dave","role":"listener","wireguard_key":"'$(wgpub)'"}')" 409
 check "removing dave drops his writer key" "$(c "${A[@]}" -d "csrf=$tok&name=dave" $U/remove)" 303
 check "  key gone" "$(grep -c 'localbeat-writer:dave$' authorized_keys)" 0
+check "removing erin drops her from the users file" "$(c "${A[@]}" -d "csrf=$tok&name=erin" $U/remove)" 303
+check "  sam's line gone, jim's kept" "$(grep -c 'sam' users)$(grep -cx 'jim: carol' users)" 01
 kill $PID
 echo "--- admin log:"; cat admin.log
 echo "passed $pass, failed $fail"

@@ -127,9 +127,16 @@ def list_people():
     rows = []
     for line in out.splitlines():
         parts = line.split("\t")
-        if len(parts) == 4:
+        if len(parts) == 4:  # an older localbeat-people: no users yet
+            parts.append("-")
+        if len(parts) == 5:
             rows.append(parts)
     return rows, None
+
+
+def user_names(rows):
+    """The users devices belong to, for the "whose device?" suggestions."""
+    return sorted({r[4] for r in rows or [] if r[4] != "-"})
 
 
 def music_owner():
@@ -248,6 +255,10 @@ def new_request(body, ip):
         return 400, {"error": "an admin needs an ssh-ed25519 public key"}
     if not computer.isprintable():
         computer = ""
+    # Whose device it is, as the computer suggests it; the admin decides.
+    user = body.get("user") or ""
+    if not isinstance(user, str) or (user and not NAME.match(user)):
+        return 400, {"error": "user: lowercase letters, digits and -, e.g. jim"}
     rows, _ = list_people()
     if rows and any(r[0] == name for r in rows):
         return 409, {"error": f"{name} is already on the server: pick another name, or ask the admin to remove the old one"}
@@ -259,20 +270,21 @@ def new_request(body, ip):
     token = secrets.token_urlsafe(24)
     req = {"id": secrets.token_hex(8), "token": token_hash(token), "code": new_code(), "name": name,
            "role": role, "computer": computer, "wireguard_key": wg, "ssh_key": ssh if role == "admin" else "",
-           "ip": ip, "created": time.time(), "state": "waiting"}
+           "user": user, "ip": ip, "created": time.time(), "state": "waiting"}
     save_request(req)
     log(f"join request from {ip}: {name} ({role}), code {req['code']}")
     return 201, {"id": req["id"], "token": token, "code": req["code"]}
 
 
-def approve(req, role):
-    """Makes the person (and the writer, for an admin); None or an error."""
+def approve(req, role, user=""):
+    """Makes the person (and the writer, for an admin), the device of `user`
+    if given; None or an error."""
     name = req["name"]
-    ok, out = people("add", name, "--public-key", req["wireguard_key"], "--json")
+    ok, out = people("add", name, "--public-key", req["wireguard_key"], "--json", *(["--user", user] if user else []))
     if not ok:
         return out
     d = json.loads(out)
-    result = {"name": name, "role": role, "tunnel": d.get("tunnel"),
+    result = {"name": name, "role": role, "user": user or name, "tunnel": d.get("tunnel"),
               "music": {"server": d["server"], "login": name, "secret": d["secret"]}}
     if role == "admin":
         ok, out = writers("add", name, stdin=req["ssh_key"] + "\n")
@@ -354,7 +366,16 @@ def form(action, label, name="", cls="", extra=""):
             f'<button class="{cls}">{label}</button></form>')
 
 
-def requests_card():
+def users_datalist(users):
+    return '<datalist id="users">' + "".join(f'<option value="{html.escape(u)}">' for u in users) + "</datalist>"
+
+
+def user_input(value, placeholder="whose device? e.g. jim"):
+    return (f'<input type="text" name="user" value="{html.escape(value)}" list="users" placeholder="{placeholder}" '
+            f'pattern="[a-z0-9][a-z0-9\\-]{{0,30}}" autocomplete="off" style="width:11rem">')
+
+
+def requests_card(users=()):
     waiting = [r for r in all_requests() if r["state"] == "waiting"]
     if not waiting:
         return ""
@@ -363,16 +384,23 @@ def requests_card():
         mins = int((time.time() - r["created"]) // 60)
         rid = f'<input type="hidden" name="id" value="{r["id"]}">'
         role = "<b>admin</b> (rips CDs, sends them here)" if r["role"] == "admin" else "listener"
-        actions = form("/approve", "Approve", r["name"], "primary", rid)
+        # One form: whose device it is, then how to approve it.
+        buttons = '<button class="primary" name="as" value="">Approve</button>'
         if r["role"] == "admin":
-            actions += " " + form("/approve", "Approve as listener", r["name"], "",
-                                  rid + '<input type="hidden" name="as" value="listener">')
+            buttons += ' <button name="as" value="listener">Approve as listener</button>'
+        actions = (f'<form class="inline" method="post" action="/approve">'
+                   f'<input type="hidden" name="csrf" value="{CSRF}">'
+                   f'<input type="hidden" name="name" value="{html.escape(r["name"])}">{rid}'
+                   f'{user_input(r.get("user", ""))} {buttons}</form>')
         actions += " " + form("/deny", "Deny", r["name"], "danger", rid)
         trs.append(f'<tr><td><b>{html.escape(r["name"])}</b><br><span class="muted">{html.escape(r["computer"] or "?")}'
                    f' &middot; {html.escape(r["ip"])} &middot; {mins} min ago</span></td><td>{role}</td>'
                    f'<td><code style="font-size:1.2rem">{html.escape(r["code"])}</code></td><td class="actions">{actions}</td></tr>')
     return ('<h2>Waiting to join</h2><div class="card"><p class="muted">From LocalBeat Studio. Approve only if the code '
-            'matches the one on that computer\'s screen.</p><table><tr><th>Name</th><th>Asks to be</th><th>Code</th><th></th></tr>'
+            'matches the one on that computer\'s screen. <b>Whose device?</b> The user it belongs to: all of a user\'s '
+            'devices share their playlists (empty: a user of its own).</p>'
+            + users_datalist(users)
+            + '<table><tr><th>Name</th><th>Asks to be</th><th>Code</th><th></th></tr>'
             + "".join(trs) + "</table></div>")
 
 
@@ -383,7 +411,8 @@ def home_page(error=None, notice=None):
         parts.append(f'<p class="error">{html.escape(error)}</p>')
     if notice:
         parts.append(f'<p>{html.escape(notice)}</p>')
-    parts.append(requests_card())
+    users = user_names(rows)
+    parts.append(requests_card(users))
     if rows is None:
         parts.append(f'<p class="error">Could not list people: {html.escape(err)}</p>')
     elif not rows:
@@ -391,14 +420,16 @@ def home_page(error=None, notice=None):
     else:
         sends = writer_names()
         trs = []
-        for name, ip, secs, login in rows:
+        for name, ip, secs, login, user in rows:
             tunnel = "home only (no tunnel)" if ip == "-" else f"{html.escape(ip)} &middot; {ago(secs)}"
             login_txt = "login" if login == "yes" else '<span class="error">no login</span>'
             role = "admin" if name in sends else ""
+            owner = form("/user", "Set", name, "", user_input("" if user == "-" else user, "a user, e.g. jim"))
             actions = (form("/login", "New login", name) + " "
                        + f'<form class="inline" method="get" action="/remove"><input type="hidden" name="name" value="{html.escape(name)}"><button class="danger">Remove</button></form>')
-            trs.append(f"<tr><td><b>{html.escape(name)}</b></td><td>{tunnel}</td><td>{login_txt}</td><td>{role}</td><td class=\"actions\">{actions}</td></tr>")
-        parts.append('<div class="card"><table><tr><th>Name</th><th>Tunnel</th><th>Login</th><th>Sends rips</th><th></th></tr>'
+            trs.append(f"<tr><td><b>{html.escape(name)}</b></td><td>{owner}</td><td>{tunnel}</td><td>{login_txt}</td><td>{role}</td><td class=\"actions\">{actions}</td></tr>")
+        parts.append('<div class="card">' + users_datalist(users)
+                     + '<table><tr><th>Device</th><th>User</th><th>Tunnel</th><th>Login</th><th>Sends rips</th><th></th></tr>'
                      + "".join(trs) + "</table></div>")
     parts.append(f"""<h2>Add a person</h2><div class="card">
 <form method="post" action="/add"><input type="hidden" name="csrf" value="{CSRF}">
@@ -611,13 +642,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send(200, home_page(notice=f"Denied {name}."))
                 return
             role = "listener" if fields.get("as", [""])[0] == "listener" else req["role"]
-            err = approve(req, role)
+            user = fields.get("user", [""])[0].strip()
+            if user and not NAME.match(user):
+                self.send(400, home_page(error="Whose device: a user name, lowercase letters, digits and - (e.g. jim)."))
+                return
+            err = approve(req, role, user)
             if err:
                 log(f"approve {name} failed: {err}")
                 self.send(400, home_page(error=err))
                 return
-            log(f"approved {name} as {role} (from {who})")
-            self.send(200, home_page(notice=f"Approved {name} as {role}: their computer finishes setting itself up."))
+            log(f"approved {name} as {role}, user {user or name} (from {who})")
+            self.send(200, home_page(notice=f"Approved {name} as {role}" + (f", {user}'s device" if user else "")
+                                     + ": their computer finishes setting itself up."))
+        elif path == "/user":
+            user = fields.get("user", [""])[0].strip()
+            if not NAME.match(user):
+                self.send(400, home_page(error="User: lowercase letters, digits and - (e.g. jim)."))
+                return
+            ok, out = people("user", name, user)
+            if not ok:
+                log(f"user {name} {user} failed: {out}")
+                self.send(400, home_page(error=out))
+                return
+            log(f"{name} is now {user}'s device (from {who})")
+            self.send(200, home_page(notice=f"{name} is now {user}'s device: it shares {user}'s playlists."))
         else:
             self.send(404, page("Not found", "<p>Not found.</p>"))
 

@@ -3,10 +3,17 @@
 # (key pair) for their phone and a login for LocalBeat. Installed by
 # host/setup.sh as /usr/local/sbin/localbeat-people.
 #
-#   sudo localbeat-people add NAME [--endpoint HOST] [--public-key KEY] [--json]
+#   sudo localbeat-people add NAME [--user USER] [--endpoint HOST] [--public-key KEY] [--json]
 #   sudo localbeat-people login NAME [--json]
+#   sudo localbeat-people user NAME USER
 #   sudo localbeat-people remove NAME
 #   sudo localbeat-people list [--tsv]
+#
+# Each NAME is a device (a phone, LocalBeat Studio on a computer); devices
+# belong to users (--user, or `user NAME USER` later), kept in the users file
+# /etc/localbeat/users as "user: device device…" lines, which the music server
+# reads with the logins: a user's playlists are the same on all their devices.
+# A device with no user is a user of its own.
 #
 # add: makes the phone's WireGuard keys and adds its peer to wg0 (without
 # dropping the others), makes a login, and shows two QR codes:
@@ -32,15 +39,16 @@
 # --json / --tsv: for the admin page (localbeat-admin): add and login print
 # one JSON object (name, wireguard config, LocalBeat link, server, secret)
 # instead of QR codes; list prints name, tunnel IP, seconds since the last
-# handshake (- = never), login yes/no, tab-separated.
+# handshake (- = never), login yes/no, user (- = none), tab-separated.
 #
-# For tests: WG_CONF, ENDPOINT_FILE, PEOPLE_DIR, NO_SYNC=1 (don't touch wg0
-# or the server) and PRINT_CONFIG=1 (text instead of QR codes).
+# For tests: WG_CONF, ENDPOINT_FILE, PEOPLE_DIR, USERS_FILE, NO_SYNC=1 (don't
+# touch wg0 or the server) and PRINT_CONFIG=1 (text instead of QR codes).
 set -euo pipefail
 
 WG_CONF=${WG_CONF:-/etc/wireguard/wg0.conf}
 ENDPOINT_FILE=${ENDPOINT_FILE:-/etc/localbeat/wireguard-endpoint}
 PEOPLE_DIR=${PEOPLE_DIR:-/etc/localbeat/people}
+USERS_FILE=${USERS_FILE:-/etc/localbeat/users}
 SERVER_IP=10.8.0.1
 NET=10.8.0
 PORT=51820
@@ -50,7 +58,7 @@ JSON=""        # --json: add/login print one JSON object
 WG_TEXT=""     # the new phone's WireGuard config, for --json
 
 die() { echo "localbeat-people: $*" >&2; exit 1; }
-usage() { sed -n '6,9p' "$0" | sed 's/^# *//'; exit 2; }
+usage() { sed -n '6,10p' "$0" | sed 's/^# *//'; exit 2; }
 
 [[ $EUID -eq 0 || -n ${NO_SYNC:-} ]] || die "run with sudo"
 [[ -f $WG_CONF ]] || die "$WG_CONF not found: run host/setup.sh first"
@@ -75,6 +83,42 @@ reload_server() {
 # "# person: NAME" comment lines mark each [Peer] block.
 has_peer() { grep -qx "# person: $1" "$WG_CONF"; }
 has_login() { [[ -f $PEOPLE_DIR/$1 ]]; }
+
+# The user a device belongs to (empty if none).
+user_of() {
+    [[ -f $USERS_FILE ]] || return 0
+    awk -v d="$1" '/^[[:space:]]*(#|$)/ || !/:/ {next}
+        { name = substr($0, 1, index($0, ":") - 1); gsub(/[[:space:]]/, "", name)
+          n = split(substr($0, index($0, ":") + 1), devs, " ")
+          for (i = 1; i <= n; i++) if (devs[i] == d) { print name; exit } }' "$USERS_FILE"
+}
+
+# Puts DEVICE under USER in the users file ("" = under no one), then has the
+# server read it again. Comments and other lines are kept.
+set_user() {
+    local device=$1 user=$2 tmp
+    mkdir -p "$(dirname "$USERS_FILE")"
+    tmp=$(mktemp "$USERS_FILE.XXXXXX")
+    {
+        if [[ -f $USERS_FILE ]]; then cat "$USERS_FILE"
+        else echo "# user: devices (localbeat-people user DEVICE USER). The music server reads it."
+        fi
+    } | awk -v d="$device" -v u="$user" '
+        /^[[:space:]]*(#|$)/ || !/:/ {print; next}
+        { name = substr($0, 1, index($0, ":") - 1); gsub(/[[:space:]]/, "", name)
+          n = split(substr($0, index($0, ":") + 1), devs, " ")
+          out = ""
+          for (i = 1; i <= n; i++) if (devs[i] != d) out = out " " devs[i]
+          if (name == u) { out = out " " d; done = 1 }
+          if (out != "") print name ":" out }
+        END { if (u != "" && !done) print u ": " d }' >"$tmp"
+    if [[ -z ${NO_SYNC:-} ]]; then
+        chown root:localbeat "$tmp"
+        chmod 640 "$tmp"
+    fi
+    mv "$tmp" "$USERS_FILE"
+    reload_server
+}
 
 # A JSON string: the values here are names, base64 keys, URLs and newlines.
 json_str() {
@@ -150,7 +194,8 @@ cmd_list() {
                 seen=$(awk -v k="$key" '$1==k{print $2}' <<<"$handshakes")
                 [[ -n $seen && $seen != 0 ]] && secs=$((now - seen))
             fi
-            printf '%s\t%s\t%s\t%s\n' "$name" "${ip%/32}" "$secs" "$(has_login "$name" && echo yes || echo no)"
+            user=$(user_of "$name")
+            printf '%s\t%s\t%s\t%s\t%s\n' "$name" "${ip%/32}" "$secs" "$(has_login "$name" && echo yes || echo no)" "${user:--}"
             continue
         fi
         if [[ $ip == - ]]; then
@@ -164,13 +209,15 @@ cmd_list() {
             fi
         fi
         if has_login "$name"; then login="login"; else login="no login (localbeat-people login $name)"; fi
-        printf '%-16s %-34s %s\n' "$name" "$tunnel" "$login"
+        user=$(user_of "$name")
+        printf '%-16s %-14s %-34s %s\n' "$name" "${user:+user $user}" "$tunnel" "$login"
     done
 }
 
 cmd_add() {
-    local name=$1 endpoint=${2:-} given_pub=${3:-}
+    local name=$1 endpoint=${2:-} given_pub=${3:-} user=${4:-}
     valid_name "$name"
+    [[ -z $user ]] || valid_name "$user"
     if [[ -n $given_pub ]]; then
         # A WireGuard public key: 32 bytes, base64 (44 characters, one '=').
         [[ $given_pub =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]] || die "not a WireGuard public key"
@@ -208,6 +255,7 @@ cmd_add() {
     printf '\n# person: %s\n# added %s\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\n' \
         "$name" "$(date +%F)" "$pub" "$psk" "$ip" >>"$WG_CONF"
     sync_wg
+    [[ -z $user ]] || set_user "$name" "$user"
 
     local priv_line=""
     [[ -n $priv ]] && priv_line="PrivateKey = $priv"$'\n'
@@ -263,7 +311,17 @@ cmd_remove() {
         rm -f "$PEOPLE_DIR/$name"
         reload_server
     fi
+    [[ -n $(user_of "$name") ]] && set_user "$name" ""
     echo "Removed $name: their phone can no longer connect or log in."
+}
+
+cmd_user() {
+    local name=$1 user=$2
+    valid_name "$name"
+    valid_name "$user"
+    has_peer "$name" || has_login "$name" || die "no device called $name (see: localbeat-people list)"
+    set_user "$name" "$user"
+    echo "$name is now $user's device: it shares $user's playlists."
 }
 
 case ${1:-} in
@@ -272,16 +330,19 @@ case ${1:-} in
         name=$2; shift 2
         endpoint=""
         public_key=""
+        user=""
         while (($#)); do
             case $1 in
                 --endpoint) endpoint=${2:?--endpoint HOST}; shift 2 ;;
                 --public-key) public_key=${2:?--public-key KEY}; shift 2 ;;
+                --user) user=${2:?--user USER}; shift 2 ;;
                 --json) JSON=1; shift ;;
                 *) usage ;;
             esac
         done
-        cmd_add "$name" "$endpoint" "$public_key"
+        cmd_add "$name" "$endpoint" "$public_key" "$user"
         ;;
+    user) [[ $# -eq 3 ]] || usage; cmd_user "$2" "$3" ;;
     login)
         [[ $# -ge 2 ]] || usage
         [[ ${3:-} == --json ]] && JSON=1
