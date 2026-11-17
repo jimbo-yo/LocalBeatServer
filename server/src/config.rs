@@ -30,6 +30,15 @@ pub struct Config {
     /// someone needs no restart.
     #[serde(default)]
     pub people: Option<PathBuf>,
+    /// Which devices (logins) belong to which user: lines `user: device
+    /// device…` (`localbeat-people add DEVICE --user NAME` writes it). A login
+    /// not listed is a user of its own. Read with the logins (start, SIGHUP).
+    #[serde(rename = "users", default)]
+    pub users_file: Option<PathBuf>,
+    /// Where playlists are kept, one JSON file each. Not the cache (that is
+    /// disposable). Without it the playlist calls answer "not set up".
+    #[serde(default)]
+    pub playlists: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -70,6 +79,21 @@ impl Config {
             }
         }
         all
+    }
+
+    /// Device (login) → user, from the users file.
+    pub fn users(&self) -> std::collections::HashMap<String, String> {
+        match &self.users_file {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) => parse_users(&text, &path.display().to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+                Err(e) => {
+                    tracing::warn!("users file {}: {e}", path.display());
+                    Default::default()
+                }
+            },
+            None => Default::default(),
+        }
     }
 
     pub fn workers(&self) -> usize {
@@ -113,6 +137,39 @@ fn load_people(dir: &Path) -> Vec<User> {
     }
     people.sort_by(|a, b| a.name.cmp(&b.name));
     people
+}
+
+/// The users file: `user: device device…` per line, `#` comments. A device
+/// under two users stays with the first; bad names are skipped with a warning.
+pub fn parse_users(text: &str, origin: &str) -> std::collections::HashMap<String, String> {
+    let mut devices = std::collections::HashMap::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((user, list)) = line.split_once(':') else {
+            tracing::warn!("{origin}:{}: not `user: device…`; skipped", n + 1);
+            continue;
+        };
+        let user = user.trim();
+        if !valid_name(user) {
+            tracing::warn!("{origin}:{}: {user:?} is not a user name; skipped", n + 1);
+            continue;
+        }
+        for device in list.split_whitespace() {
+            if !valid_name(device) {
+                tracing::warn!("{origin}:{}: {device:?} is not a device name; skipped", n + 1);
+            } else if let Some(first) = devices.get(device) {
+                if first != user {
+                    tracing::warn!("{origin}:{}: {device} already belongs to {first}; skipped", n + 1);
+                }
+            } else {
+                devices.insert(device.to_string(), user.to_string());
+            }
+        }
+    }
+    devices
 }
 
 /// Same rule as `localbeat-people`: lowercase letters, digits and -, up to 31.

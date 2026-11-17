@@ -6,12 +6,14 @@
 pub mod config;
 pub mod library;
 pub mod opus;
+pub mod playlists;
 pub mod subsonic;
 
 use anyhow::Result;
 use axum::Router;
 use axum::routing::get;
 use library::Catalogue;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -19,6 +21,9 @@ pub struct AppState {
     pub config: config::Config,
     /// Who can log in; replaced by [AppState::reload_logins].
     pub logins: RwLock<Arc<Vec<config::User>>>,
+    /// Device (login) → user, from the users file; reloaded with the logins.
+    pub users: RwLock<Arc<HashMap<String, String>>>,
+    pub playlists: playlists::Store,
     pub catalogue: RwLock<Arc<Catalogue>>,
     pub converter: Arc<opus::Converter>,
     converting: AtomicBool,
@@ -37,8 +42,12 @@ impl AppState {
         let converter = Arc::new(opus::Converter::new(&config.cache, config.workers())?);
         let logins = config.logins();
         tracing::info!("logins: {}", names(&logins));
+        let users = config.users();
+        let playlists = playlists::Store::open(config.playlists.as_deref())?;
         Ok(Arc::new(AppState {
             logins: RwLock::new(Arc::new(logins)),
+            users: RwLock::new(Arc::new(users)),
+            playlists,
             catalogue: RwLock::new(Arc::new(Catalogue::default())),
             converter,
             converting: AtomicBool::new(false),
@@ -62,6 +71,25 @@ impl AppState {
         let logins = self.config.logins();
         tracing::info!("logins reloaded: {}", names(&logins));
         *self.logins.write().unwrap() = Arc::new(logins);
+        *self.users.write().unwrap() = Arc::new(self.config.users());
+    }
+
+    /// The user a device (login) belongs to: from the users file, else the
+    /// device is a user of its own.
+    pub fn user_of(&self, device: &str) -> String {
+        self.users.read().unwrap().get(device).cloned().unwrap_or_else(|| device.to_string())
+    }
+
+    /// Every user: those in the users file, and logins not in it. Sorted.
+    pub fn user_names(&self) -> Vec<String> {
+        let users = self.users.read().unwrap().clone();
+        let mut all: Vec<String> = users.values().cloned().collect();
+        for login in self.logins.read().unwrap().iter() {
+            all.push(users.get(&login.name).cloned().unwrap_or_else(|| login.name.clone()));
+        }
+        all.sort();
+        all.dedup();
+        all
     }
 }
 
@@ -150,6 +178,13 @@ async fn scan_once(state: &Arc<AppState>) {
     *state.catalogue.write().unwrap() = cat.clone();
     if !changed {
         return;
+    }
+    // Songs renamed or replaced (a re-rip, a FLAC rip of a Misc album): keep
+    // playlists pointing at them.
+    {
+        let state = state.clone();
+        let cat = cat.clone();
+        let _ = tokio::task::spawn_blocking(move || state.playlists.refresh(&cat)).await;
     }
     tracing::info!(
         "library: {} albums, {} songs ({:.1}s)",

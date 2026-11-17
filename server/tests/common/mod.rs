@@ -50,8 +50,15 @@ pub struct Server {
 /// A server over the libraries under `root` (FLAC, Miscellaneous), scanned,
 /// with an empty cache of its own and no background conversion.
 pub fn server_over(root: &Path, name: &str) -> Server {
+    server_with(root, name, |_| {})
+}
+
+/// Like [server_over], with the settings changed first (more logins, a users
+/// file, a playlists folder to reuse). Playlists go to a fresh folder unless
+/// `change` sets one.
+pub fn server_with(root: &Path, name: &str, change: impl FnOnce(&mut Config)) -> Server {
     let _ = tracing_subscriber::fmt().with_test_writer().with_env_filter("info,lofty=error").try_init();
-    let config = Config {
+    let mut config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         libraries: vec![root.join("FLAC"), root.join("Miscellaneous")],
         cache: scratch(&format!("{name}-cache")),
@@ -59,7 +66,13 @@ pub fn server_over(root: &Path, name: &str) -> Server {
         rescan_minutes: 10,
         users: vec![User { name: USER.into(), password: PASSWORD.into() }],
         people: None,
+        users_file: None,
+        playlists: None,
     };
+    change(&mut config);
+    if config.playlists.is_none() {
+        config.playlists = Some(scratch(&format!("{name}-playlists")));
+    }
     let state = AppState::new(config).unwrap();
     let cat = library::scan(&state.config.libraries, None);
     *state.catalogue.write().unwrap() = Arc::new(cat);
@@ -114,6 +127,25 @@ impl Server {
     pub async fn call(&self, path: &str) -> Reply {
         let sep = if path.contains('?') { "&" } else { "?" };
         self.raw(&format!("/rest/{path}{sep}{}", auth()), &[]).await
+    }
+
+    /// As another login (plain password; `path` like "getPlaylists?x=y").
+    pub async fn call_as(&self, user: &str, password: &str, path: &str) -> Reply {
+        let sep = if path.contains('?') { "&" } else { "?" };
+        self.raw(&format!("/rest/{path}{sep}u={user}&p={}&v=1.16.1&c=tests&f=json", encode(password)), &[]).await
+    }
+
+    /// A form POST (OpenSubsonic formPost): everything, the login too, in the body.
+    pub async fn post_form(&self, method: &str, body: &str) -> Reply {
+        let req = Request::post(format!("/rest/{method}"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("{body}&{}", auth())))
+            .unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec();
+        Reply { status, headers, body }
     }
 
     pub async fn raw(&self, uri: &str, headers: &[(&str, &str)]) -> Reply {

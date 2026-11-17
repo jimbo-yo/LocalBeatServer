@@ -13,6 +13,13 @@ libraries = ["/home/me/Music/FLAC", "/home/me/Music/Miscellaneous"]
 # time and it rebuilds in the background.
 cache = "/home/me/.cache/localbeat-server"
 
+# Playlists, one JSON file each (not in the cache: that one is disposable).
+playlists = "/home/me/.local/share/localbeat-server/playlists"
+
+# Which logins belong to which user ("jim: my-phone my-windows-pc"); a login not
+# listed is a user of its own.
+# users = "/home/me/.config/localbeat-server/users"
+
 # Cores for background conversion (default: all but one).
 # workers = 3
 

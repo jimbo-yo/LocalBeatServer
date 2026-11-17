@@ -20,6 +20,8 @@ fn config(people: Option<&Path>) -> Config {
         rescan_minutes: 10,
         users: vec![User { name: USER.into(), password: PASSWORD.into() }],
         people: people.map(Path::to_path_buf),
+        users_file: None,
+        playlists: None,
     }
 }
 

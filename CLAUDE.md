@@ -199,7 +199,7 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   converting), `subsonic.rs` (auth, JSON responses like Navidrome's: ping,
   getLicense, getOpenSubsonicExtensions, getMusicFolders, getAlbumList2,
   getAlbum, getSong, search3 (empty query = everything), getCoverArt,
-  stream, download)
+  stream, download; playlists: see "Users, devices and playlists")
 - Only FLAC is converted; Opus/AAC/MP3 are served as they are (no
   "min(160 kbps, source)" re-encoding yet). Responses are JSON only (`f=json`;
   LocalBeat's choice); no XML yet
@@ -284,6 +284,44 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   (WireGuard), sandboxed to /etc/wireguard and /etc/localbeat; starts once
   the password exists. Test: `host/test-admin.sh` on the Mac (24 checks, no
   root, scratch files)
+
+## Users, devices and playlists (built 2026-11-17, branch `playlists`, not yet on the Mac)
+
+Design: LocalBeat **`docs/control.md`** (AI control and playlists; the
+order of work for the whole suite). Decided by the user 2026-11-17:
+- **Playlists live on this server**, so one playlist shows on the phone, in
+  Studio and to an AI (`localbeat mcp` in Studio's CLI, next step). The
+  phone keeps its own playlists only for the offline edition / no server.
+- **Devices belong to users.** Each login is a device; the **users file**
+  (`users = "/etc/localbeat/users"`, lines `jim: my-phone my-windows-pc
+  my-linux-pc`, read with the logins at start and on SIGHUP) says whose.
+  A login not listed is a user of its own. Playlists belong to the user, so
+  all their devices see and edit the same ones. To do (step 1b):
+  `localbeat-people add DEVICE --user NAME`, "whose device?" on the admin
+  page's Approve, the Mac's users file.
+- **Sharing:** the owner shares with named users (`sharedWith`) or everyone
+  (`public`); they see and play it, only the owner changes it (error 50).
+- Calls: `getPlaylists`, `getPlaylist`, `createPlaylist` (with
+  `playlistId` = replace the songs: how clients reorder), `updatePlaylist`
+  (`songIndexToRemove` counts the songs shown), `deletePlaylist`, `getUsers`
+  (user names, any login). Unknown song ID or user = error 70, nothing
+  changed. Extensions declared: `formPost` (parameters, login included, in
+  a form POST body; parameters may repeat; last value wins for single ones)
+  and our `localbeatPlaylistSharing` (`sharedWith` in and out). Replies add
+  `owner` (the user), `readonly`, `missing`, `sharedWith` (owner only).
+- Stored in `playlists = "/var/lib/localbeat/playlists"` (unit:
+  `StateDirectory=localbeat`; back it up), one `<id>.json` each (`p` + 12
+  hex), written to .tmp, synced, renamed. Entries keep the song's library
+  path plus MusicBrainz recording, artist, title, album, length: found by
+  path, else recording, else folded artist + title (FLAC first, same album,
+  closest length). After each scan, entries found under a new path get it;
+  ones not found stay in the file and are left out of replies (`missing`).
+- Code `src/playlists.rs` (store, lookup), handlers in `subsonic.rs`.
+  Tests `tests/playlists.rs` (devices of one user, sharing, editing,
+  formPost, restarts, renamed / replaced / vanished songs, users file)
+- To put on the Mac: build, `dist/install.sh`, add `users` and `playlists`
+  to /etc/localbeat/server.toml, write /etc/localbeat/users, restart.
+  Ask first
 
 ## Joining from LocalBeat Studio (built 2026-11-16, not yet on the Mac)
 

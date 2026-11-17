@@ -26,6 +26,16 @@ rescan_minutes = 10
 # read again on: sudo systemctl reload localbeat-server
 people = "/etc/localbeat/people"
 
+# Which devices (logins) belong to which user, one line per user:
+#   jim: my-phone my-windows-pc my-linux-pc
+# A user's playlists are the same on all their devices. A login not listed is
+# a user of its own. Read again with the logins (systemctl reload).
+users = "/etc/localbeat/users"
+
+# Playlists, one JSON file each: the service's state directory (made by
+# systemd; not the cache, which is disposable). Back it up with the music.
+playlists = "/var/lib/localbeat/playlists"
+
 # Logins written here instead, e.g. a shared one for testing:
 # [[user]]
 # name = "dev"

@@ -23,8 +23,10 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 
-# /var/cache/localbeat, owned by the localbeat user, made by systemd.
+# /var/cache/localbeat (disposable) and /var/lib/localbeat (playlists: keep,
+# back up), owned by the localbeat user, made by systemd.
 CacheDirectory=localbeat
+StateDirectory=localbeat
 UMask=0027
 
 # Background conversion is the only heavy work: keep it behind everything else.
@@ -33,7 +35,7 @@ IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 
 # Sandbox: the whole system read-only (the music too), no home folders, no
-# devices, no privileges. Writable: the cache directory only.
+# devices, no privileges. Writable: the cache and state directories only.
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
