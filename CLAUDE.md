@@ -462,6 +462,13 @@ server in (copy library + Opus cache, measure encode speed), WireGuard +
 (designed 2026-11-14: CDRipPipeline `docs/server-library.md`; the server
 becomes the one master copy, so backups move up), access from outside.
 
+## Whole-house audio (idea only, 2026-11-19)
+
+The server playing to speakers around the house, controlled from a web page,
+LocalBeat and Studio: **`docs/whole-house-audio.md`**. Bluetooth ruled out
+(LDAC lossy and room-range; aptX Lossless Qualcomm-only); leaning Snapcast
+(Pi Zero 2 W per room). Nothing decided or built.
+
 ## Open questions
 
 - Authentication: Subsonic token auth (md5(secret + salt)) with random
