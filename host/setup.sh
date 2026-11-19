@@ -200,7 +200,20 @@ if ! cmp -s "$HERE/localbeat-writers" /usr/local/bin/localbeat-writers; then
 else
     ok "localbeat-writers installed"
 fi
-writers=$(sudo -u "$OWNER" env KEYS_FILE="$(getent passwd "$OWNER" | cut -d: -f6)/.ssh/authorized_keys" \
+# The writers' keys run this: rsync (through rrsync) or moving songs out of
+# the library into $LIBRARY/Removed (LocalBeat Studio's "Remove from library").
+[[ -f $HERE/localbeat-writer-session ]] || { echo "localbeat-writer-session not found next to setup.sh" >&2; exit 1; }
+if ! cmp -s "$HERE/localbeat-writer-session" /usr/local/bin/localbeat-writer-session; then
+    install -m755 "$HERE/localbeat-writer-session" /usr/local/bin/localbeat-writer-session
+    restorecon /usr/local/bin/localbeat-writer-session 2>/dev/null || true
+    did "localbeat-writer-session installed"
+else
+    ok "localbeat-writer-session installed"
+fi
+keys_file="$(getent passwd "$OWNER" | cut -d: -f6)/.ssh/authorized_keys"
+# Keys added before it ran rrsync directly: they get the session script.
+ok "$(sudo -u "$OWNER" env KEYS_FILE="$keys_file" /usr/local/bin/localbeat-writers upgrade 2>&1 || true)"
+writers=$(sudo -u "$OWNER" env KEYS_FILE="$keys_file" \
     /usr/local/bin/localbeat-writers list 2>/dev/null | cut -f1 | paste -sd, - || true)
 ok "writers: ${writers:-none yet}"
 

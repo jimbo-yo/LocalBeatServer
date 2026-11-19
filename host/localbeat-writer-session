@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# The forced command of the writers' SSH keys (localbeat-writers puts it in
+# authorized_keys): everything a computer that sends rips (an admin computer
+# running LocalBeat Studio) may do with its key. Installed by host/setup.sh
+# as /usr/local/bin/localbeat-writer-session.
+#
+#   - rsync into the library: handed to rrsync -munge -no-del, as before
+#     (no shell, no deleting, no folders outside the library)
+#   - "localbeat-remove": takes songs out of the library (Studio's
+#     "Remove from library"). Nothing is deleted: they move to
+#       LIBRARY/Removed/<date-time>/<library folder>/<path>
+#     To undo, move them back (then a scan, or wait for the 10-minute one).
+#
+# localbeat-remove reads paths on stdin, one per line, each relative to a
+# library folder (FLAC or Miscellaneous), as the music server's song "path"
+# gives them: "Artist/Album/01. Artist - Title.flac". Only music files, no
+# "..", nothing outside the library (symlinks are not followed). A folder
+# left with no music in it (cover.jpg, the rip log) goes along, and an
+# artist folder left empty is removed. One line out per path: "removed
+# FOLDER/PATH", "missing PATH" or "refused PATH".
+#
+# In authorized_keys: command="/usr/local/bin/localbeat-writer-session /srv/music"
+# For tests: RRSYNC (default /usr/bin/rrsync), SSH_ORIGINAL_COMMAND.
+set -euo pipefail
+shopt -s dotglob nullglob
+
+LIBRARY=${1:?usage: localbeat-writer-session LIBRARY}
+RRSYNC=${RRSYNC:-/usr/bin/rrsync}
+FOLDERS=(FLAC Miscellaneous)
+AUDIO='flac|mp3|m4a|m4p|ogg|oga|opus|wav|aif|aiff'
+
+# A path a writer may name: relative, no . or .. parts, a music file.
+valid() {
+    local rel=$1
+    [[ -n $rel && $rel != /* && /$rel/ != */../* && /$rel/ != */./* && $rel != *//* ]] || return 1
+    [[ ${rel,,} =~ \.($AUDIO)$ ]]
+}
+
+# Whether a folder still holds music (at any depth).
+has_music() { [[ -n $(find "$1" -type f -regextype posix-extended -iregex ".*\.($AUDIO)" -print -quit) ]]; }
+
+remove() {
+    local stamp rel f root src dest found
+    stamp=$(date +%Y-%m-%d_%H%M%S)
+    local -A dirs=()
+    while IFS= read -r rel || [[ -n $rel ]]; do
+        rel=${rel%$'\r'}
+        [[ -z $rel ]] && continue
+        if ! valid "$rel"; then
+            echo "refused $rel"
+            continue
+        fi
+        found=0
+        for f in "${FOLDERS[@]}"; do
+            root=$LIBRARY/$f
+            src=$root/$rel
+            [[ -f $src && ! -L $src ]] || continue
+            # Every folder on the way must be a real one inside the library.
+            [[ $(realpath -e -- "$src") == "$(realpath -e -- "$root")/$rel" ]] || continue
+            dest=$LIBRARY/Removed/$stamp/$f/$rel
+            mkdir -p -- "$(dirname -- "$dest")"
+            mv -n -- "$src" "$dest"
+            echo "removed $f/$rel"
+            dirs["$f/$(dirname -- "$rel")"]=1
+            found=1
+        done
+        ((found)) || echo "missing $rel"
+    done
+    # Album folders left with no music: the rest (cover, log) goes along.
+    local key dir
+    for key in "${!dirs[@]}"; do
+        [[ $key == */. ]] && continue   # a song right in the library folder
+        dir=$LIBRARY/$key
+        [[ -d $dir ]] && ! has_music "$dir" || continue
+        dest=$LIBRARY/Removed/$stamp/$key
+        mkdir -p -- "$dest"
+        for entry in "$dir"/*; do
+            mv -n -- "$entry" "$dest/" || true
+        done
+        rmdir -- "$dir" 2>/dev/null || true
+        # An artist folder left empty (never the library folder itself).
+        if [[ $key == */*/* ]]; then
+            rmdir -- "$(dirname -- "$dir")" 2>/dev/null || true
+        fi
+    done
+}
+
+case ${SSH_ORIGINAL_COMMAND:-} in
+    localbeat-remove) remove ;;
+    *) exec "$RRSYNC" -munge -no-del "$LIBRARY" ;;
+esac

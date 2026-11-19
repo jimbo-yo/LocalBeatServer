@@ -238,6 +238,19 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
 
 ## Writers: computers that push rips (built 2026-11-14)
 
+- **Removing from the library** (2026-11-19, for LocalBeat Studio's "Remove
+  from library…"): writer keys now run **`host/localbeat-writer-session
+  /srv/music`** (installed to /usr/local/bin by setup.sh) instead of rrsync
+  directly. It hands rsync to `rrsync -munge -no-del` as before, and adds
+  one command, `localbeat-remove`: paths on stdin, one per line, relative
+  to a library folder (the Subsonic song `path`); each found in FLAC and/or
+  Miscellaneous moves to **`/srv/music/Removed/<date-time>/<FLAC|Miscellaneous>/<path>`**
+  (outside the libraries, so never scanned); an album folder left with no
+  music goes along (cover, log), an emptied artist folder is removed.
+  Refused: `..`, `.`, absolute, non-music files; symlinks not followed.
+  Undo = move back + scan. `localbeat-writers upgrade` rewrites older
+  rrsync lines (setup.sh runs it). Tests in `host/test-writers.sh` (39)
+
 - **`host/localbeat-writers add NAME [KEY.pub]`** (also `remove`, `list`),
   run as the music owner **without sudo** (installed to /usr/local/bin by
   setup.sh, which also installs `rsync-rrsync`): one line per computer in
