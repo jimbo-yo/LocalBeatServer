@@ -75,7 +75,7 @@ ok "$(df -h --output=size,avail "$MUSIC" | tail -1 | awk '{print $1 " music volu
 vgs --noheadings --units g -o vg_free "$VG" | awk '{print "    unallocated, for growing either volume later: " $1}'
 
 step "Packages"
-want=(opus-tools flac wireguard-tools qrencode rsync rsync-rrsync dnf5-plugin-automatic lm_sensors pciutils)
+want=(opus-tools flac wireguard-tools qrencode rsync rsync-rrsync dnf5-plugin-automatic lm_sensors pciutils fastfetch)
 missing=()
 for p in "${want[@]}"; do rpm -q "$p" &>/dev/null || missing+=("$p"); done
 if ((${#missing[@]})); then

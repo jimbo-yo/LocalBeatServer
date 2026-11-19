@@ -7,6 +7,7 @@ pub mod config;
 pub mod library;
 pub mod opus;
 pub mod playlists;
+pub mod status;
 pub mod subsonic;
 
 use anyhow::Result;
@@ -34,6 +35,8 @@ pub struct AppState {
     scan_again: AtomicBool,
     /// When the last scan finished.
     last_scan: RwLock<Option<std::time::SystemTime>>,
+    /// When the server started (getServerStatus).
+    pub started: std::time::Instant,
 }
 
 impl AppState {
@@ -54,6 +57,7 @@ impl AppState {
             scanning: AtomicBool::new(false),
             scan_again: AtomicBool::new(false),
             last_scan: RwLock::new(None),
+            started: std::time::Instant::now(),
             config,
         }))
     }

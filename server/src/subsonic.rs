@@ -193,7 +193,11 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
         "getOpenSubsonicExtensions" => ok(json!({ "openSubsonicExtensions": [
             { "name": "formPost", "versions": [1] },
             { "name": PLAYLIST_SHARING, "versions": [1] },
+            { "name": crate::status::EXTENSION, "versions": [1] },
         ] })),
+        // The server computer, its disks and the library's size (LocalBeat
+        // Studio's "Server status" window). Any login: system facts only.
+        "getServerStatus" => ok(json!({ "serverStatus": crate::status::status(&state).await })),
         "getPlaylists" | "getPlaylist" | "createPlaylist" | "updatePlaylist" | "deletePlaylist" => {
             playlist_call(&state, &cat, &method, &p)
         }

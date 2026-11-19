@@ -205,3 +205,50 @@ async fn scans_dont_overlap() {
     assert!(!s.state.is_scanning());
     assert!(s.state.last_scan().is_some());
 }
+
+/// LocalBeat Studio's "Server status" window: the library folders (and the
+/// removed songs) with their sizes, the disks they're on, the conversion,
+/// and fastfetch's text or why there's none. Declared as an extension.
+#[tokio::test]
+async fn server_status() {
+    let root = common::scratch("api-status-root");
+    let copied = std::process::Command::new("cp").arg("-a").arg(common::fixtures().join("FLAC")).arg(&root).status().unwrap();
+    assert!(copied.success());
+    std::fs::create_dir_all(root.join("Miscellaneous")).unwrap();
+    std::fs::create_dir_all(root.join("Removed/2026-11-19T10-00-00/FLAC")).unwrap();
+    std::fs::write(root.join("Removed/2026-11-19T10-00-00/FLAC/x.flac"), [0u8; 1000]).unwrap();
+    let s = common::server_over(&root, "api-status");
+
+    let ext = s.call("getOpenSubsonicExtensions").await.json();
+    assert!(ext["openSubsonicExtensions"].as_array().unwrap().iter().any(|e| e["name"] == "localbeatServerStatus"));
+
+    let v = s.call("getServerStatus").await.json();
+    assert_eq!(v["status"], "ok", "{v}");
+    let st = &v["serverStatus"];
+    assert!(st["songs"].as_u64().unwrap() > 0 && st["albums"].as_u64().unwrap() > 0);
+    let folder = |name: &str| st["folders"].as_array().unwrap().iter().find(|f| f["name"] == name).cloned().unwrap_or_else(|| panic!("no {name}: {st}"));
+    assert_eq!(folder("FLAC")["kind"], "library");
+    assert!(folder("FLAC")["bytes"].as_u64().unwrap() > 0 && folder("FLAC")["files"].as_u64().unwrap() > 0);
+    assert_eq!(folder("Miscellaneous")["files"], 0);
+    assert_eq!(folder("Removed")["kind"], "removed");
+    assert_eq!(folder("Removed")["bytes"], 1000);
+    assert_eq!(folder("Opus copies")["kind"], "cache");
+
+    let disks = st["disks"].as_array().unwrap();
+    assert!(!disks.is_empty());
+    for d in disks {
+        let (total, used, avail) = (d["total"].as_u64().unwrap(), d["used"].as_u64().unwrap(), d["available"].as_u64().unwrap());
+        assert!(total > 0 && used <= total && avail <= total, "{d}");
+    }
+    let held: Vec<&str> = disks.iter().flat_map(|d| d["holds"].as_array().unwrap()).filter_map(|h| h.as_str()).collect();
+    for name in ["FLAC", "Miscellaneous", "Removed", "Opus copies", "System"] {
+        assert!(held.contains(&name), "{name} on a disk: {held:?}");
+    }
+
+    // No background conversion in tests: none made yet.
+    assert_eq!(st["opus"]["made"], 0);
+    assert!(st["opus"]["needed"].as_u64().unwrap() > 0);
+    assert!(st["fastfetch"].is_string() || st["fastfetchError"].is_string(), "{st}");
+    assert_eq!(st["scanning"], false);
+    assert!(st["version"].is_string() && st["uptimeSecs"].is_u64());
+}

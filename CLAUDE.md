@@ -216,6 +216,22 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   conversion at low priority via the unit's Nice=10; per-person logins;
   the admin page.)
 
+## Server status (built 2026-11-19, not yet on the Mac)
+
+- `getServerStatus` (extension `localbeatServerStatus`, any login; for
+  LocalBeat Studio's Settings → "Server status" window), `src/status.rs`:
+  fastfetch's plain text (settings written to `<cache>/fastfetch.jsonc`:
+  no logo, CPU temperature, no LocalIp/Disk; fastfetch 2.x dropped
+  per-module flags and exits 0 on bad options, so output starting
+  "Error:" falls back to `--structure`), each file system (statvfs: total,
+  used, available, which folders it holds), the libraries, `<music>/Removed`
+  and the Opus cache (files, bytes), Opus copies made / needed, counts,
+  scan state, version, uptime. Test: `tests/api.rs` `server_status`
+- The unit no longer has `ProcSubset=pid` (fastfetch needs /proc/meminfo,
+  uptime, loadavg; `ProtectProc=invisible` still hides other processes).
+  setup.sh installs `fastfetch`. To deploy: build in WSL, install.sh
+  (copies the unit), setup.sh
+
 ## Logins (built 2026-11-13)
 
 - One login per person: a random 24-character secret in
