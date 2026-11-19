@@ -70,7 +70,112 @@ join through DLNA or AirPlay.
 - **LocalBeat Studio: the same "Play on…"**, and the queue in its player
   bar.
 - **Per room (Snapcast):** a Pi Zero 2 W image or setup script (snapclient,
-  the DAC board, Wi-Fi, joins the server automatically).
+  the DAC board, Wi-Fi, joins the server automatically). Our own powered
+  speaker for this: "A room speaker of our own" below.
+
+## A room speaker of our own (sketch, 2026-11-19)
+
+Designed alongside this note (the user's `Projects/speakers`): a powered
+speaker with the Snapcast client and the amplifier inside, so a room needs
+nothing but a power socket and the house Wi-Fi. Still an idea: nothing bought
+or built.
+
+### What it is
+
+```
+Mac Mini                                            each speaker (one per channel)
+/srv/music -> player -> snapserver == Wi-Fi ==>  snapclient -> CamillaDSP -> DAC + amp -> woofer
+              (queue)   FLAC codec,              (~1 s buffer,  (picks L or R,             -> tweeter
+                        44100:16:2               in sync)        2-way crossover)
+```
+
+- **The speaker only plays.** No library, no login, no queue on it: snapclient
+  plays what snapserver sends. Nothing on the speaker changes when the server
+  or LocalBeat does.
+- **Not a Subsonic client.** One was considered (Mopidy with a Subsonic
+  plugin on each speaker) and set aside: a login per box, no control screen,
+  rooms not in sync, and our `stream` turns FLAC into Opus unless the
+  client asks for `format=raw` (or uses `download`), which plugins
+  generally don't.
+- **A stereo pair = two speakers, one Pi each.** Both get the same stereo
+  stream; each one's CamillaDSP settings say which channel it plays (left or
+  right). Same CamillaDSP settings on both, so both add the same delay.
+- **Active 2-way, no passive crossover.** The amp's two channels drive the
+  woofer and the tweeter separately; CamillaDSP splits the one channel into
+  both (Linkwitz-Riley crossover, level matching, room/driver correction
+  later). Cheaper than crossover inductors and capacitors, and tuning is an
+  edit to a settings file.
+- **44100:16:2 everywhere.** The FLAC library is CD rips, so snapserver's
+  stream at 44.1 kHz / 16 bit is bit-perfect for it; the player resamples
+  anything else (Miscellaneous). Snapcast's default is 48000:16:2: set it.
+- **Bandwidth is no issue:** FLAC at CD quality is ~1 Mbps per stream.
+
+### Hardware per speaker
+
+Rough prices, November 2026:
+
+| Part | Choice | ~Cost |
+|---|---|---|
+| Computer | Raspberry Pi Zero 2 W (not the original Zero: one slow core) + 16 GB card | $25 |
+| DAC + amp | Raspberry Pi DigiAMP+ (formerly IQaudio): I²S DAC and 2×35 W class-D on a HAT; takes 12–24 V and powers the Pi through the header | $30 |
+| Power | one 19–24 V brick (higher = more headroom); the only cord | $15–20 |
+| Drivers | a budget woofer + tweeter (Dayton, SB Acoustics entry level); chosen by room size | $30–70 |
+| Cabinet | MDF/plywood, terminals, port, damping; electronics on a removable back plate | $20–30 |
+
+About **$120–175 a speaker**, $250–350 a stereo pair. Cheaper but fiddlier:
+a PCM5102A DAC board + a TPA3116 amp board (~$20) and a separate 5 V supply
+for the Pi (more wiring, more chance of hum). The HiFiBerry Amp2/Amp4
+(~$50–60) is the well-supported alternative to the DigiAMP+.
+
+### Software per speaker
+
+- Raspberry Pi OS Lite (64-bit), **read-only root** (raspi-config's overlay
+  file system), so pulling the plug can't damage the card. A speaker gets
+  switched off at the wall.
+- `dtoverlay=iqaudio-dacplus,unmute_amp` in `config.txt` (DigiAMP+), the
+  onboard audio off.
+- `snapclient` (server address fixed, or found by mDNS) → an ALSA loopback
+  → `camilladsp` → the DigiAMP+. Per-speaker settings: name, channel (L/R),
+  crossover.
+- Wi-Fi power saving off (`iw wlan0 set power_save off`): the Pi's
+  default causes dropouts.
+- A setup script (or image) like `host/setup.sh`: idempotent, plain shell.
+
+### Wi-Fi
+
+The Zero 2 W has 2.4 GHz only and a small antenna on the board. Plenty for
+1 Mbps, but a cabinet full of damping blocks it: Pi near the back panel or
+the port, away from the wadding. If the 2.4 GHz band is crowded, a Pi 3A+
+(~$25) adds 5 GHz. The RT-AX55 serves both bands.
+
+### Server side, first version: MPD as a stand-in player
+
+The player in "What we'd build" is the real work. To get speakers playing
+before it exists:
+
+- **MPD on the Mac** reading `/srv/music` directly (no Subsonic in the
+  path), output a FIFO at 44100:16:2, controlled from any MPD app on the
+  phone.
+- **snapserver** with that FIFO as its source:
+  `pipe:///run/snapserver/snapfifo?name=House&sampleformat=44100:16:2&codec=flac`.
+  Both services must see the same FIFO: not under `/tmp` if either unit has
+  `PrivateTmp`.
+- **firewalld:** 1704 (audio), 1705 (control, JSON-RPC) and 1780 (snapserver's
+  web page and control over HTTP) from 192.168.1.0/24 only, like 4533.
+- LocalBeat's own player (and "Play on…" in LocalBeat and Studio) replaces
+  MPD later, feeding the same snapserver: the speakers don't change.
+
+### Open questions (speaker)
+
+- Room sizes and budget: these choose the drivers, and the drivers choose
+  the crossover.
+- Volume: Snapcast's per-room volume (in software, before CamillaDSP) for
+  everyday use, with the DigiAMP+'s hardware volume set once as the
+  ceiling? Or the hardware volume driven from Snapcast?
+- One speaker with both channels (a single box, mono or narrow stereo) for
+  small rooms, as well as pairs?
+- How a new speaker joins: a fixed server address, or mDNS, which the
+  server is to announce anyway (LAN discovery, still to do).
 
 ## Open questions
 
