@@ -82,7 +82,7 @@ cmd_add() {
     [[ ! -s $KEYS_FILE || -z $(tail -c1 "$KEYS_FILE") ]] || echo >>"$KEYS_FILE"
     printf 'restrict,from="%s",command="%s %s" %s %s %s:%s\n' \
         "$lan" "$SESSION" "$LIBRARY" "$type" "$blob" "$TAG" "$name" >>"$KEYS_FILE"
-    restorecon "$KEYS_FILE" 2>/dev/null || true
+    restorecon "$KEYS_FILE" >/dev/null 2>&1 || true
     echo "$name may now write to $LIBRARY with rsync, from $lan only."
     printf '%s\n' "$type $blob" | ssh-keygen -l -f - | awk '{print "key: " $2}'
 }
@@ -96,7 +96,7 @@ cmd_remove() {
     grep -v -E " $TAG:$name\$" "$KEYS_FILE" >"$tmp" || true
     chmod 600 "$tmp"
     mv "$tmp" "$KEYS_FILE"
-    restorecon "$KEYS_FILE" 2>/dev/null || true
+    restorecon "$KEYS_FILE" >/dev/null 2>&1 || true
     echo "$name can no longer write to the library."
 }
 
@@ -117,7 +117,7 @@ cmd_upgrade() {
     sed -E "/ $TAG:[a-z0-9-]+\$/ s#$old#command=\"$SESSION \\2\"#" "$KEYS_FILE" >"$tmp"
     chmod 600 "$tmp"
     mv "$tmp" "$KEYS_FILE"
-    restorecon "$KEYS_FILE" 2>/dev/null || true
+    restorecon "$KEYS_FILE" >/dev/null 2>&1 || true
     echo "$n writer(s) now use $SESSION"
 }
 
