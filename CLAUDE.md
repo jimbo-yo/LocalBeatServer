@@ -216,7 +216,7 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   conversion at low priority via the unit's Nice=10; per-person logins;
   the admin page.)
 
-## Server status (built 2026-11-19, not yet on the Mac)
+## Server status (built 2026-11-19; on the Mac since 2026-11-19)
 
 - `getServerStatus` (extension `localbeatServerStatus`, any login; for
   LocalBeat Studio's Settings → "Server status" window), `src/status.rs`:
@@ -229,8 +229,10 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   scan state, version, uptime. Test: `tests/api.rs` `server_status`
 - The unit no longer has `ProcSubset=pid` (fastfetch needs /proc/meminfo,
   uptime, loadavg; `ProtectProc=invisible` still hides other processes).
-  setup.sh installs `fastfetch`. To deploy: build in WSL, install.sh
-  (copies the unit), setup.sh
+  setup.sh installs `fastfetch`. Deployed with a one-off
+  `~/localbeat/install-status.sh` (setup.sh + install.sh; old files in
+  `~/localbeat/backup-20261119-status`); checked with my-windows-pc's login:
+  0.1 s, fastfetch shows the CPU at 44 °C at idle
 
 ## Logins (built 2026-11-13)
 
