@@ -32,17 +32,15 @@ here, update that note too (and the other way round).
   round, so build on the laptop until it upgrades). `dnf5-automatic`:
   security updates daily, reboot when needed. Then OpenSSH (key-only, LAN),
   WireGuard, the dynamic-DNS updater; nothing else.
-- **The Mac Mini as set up (2026-11-13):** Macmini6,2, i7-3615QM (4 cores, 8
-  threads), 8 GB, Samsung 850 Pro 1 TB; host `LocalBeatServer`,
-  192.168.1.10 (wired), user `musicuser` (sudo asks for a password: the user
-  runs root steps, e.g. `ssh -t musicuser@192.168.1.10 sudo
-  ./localbeat/setup.sh`). Base system by **`host/setup.sh`** (idempotent):
-  LVM root 100 GB, `fedora/music` 800 GB XFS at `/srv/music` (nofail, owned
-  by musicuser), ~51 GB unallocated; SSH keys only, no root; firewalld zone
-  FedoraServer: SSH from 192.168.1.0/24 only, Cockpit closed; power on after
-  a power cut (`power-on-after-power-cut.service`: HM77 register 0xa4 bit 0
-  clear); Cockpit, Bluetooth, ModemManager, VM guest tools, iSCSI, multipath
-  switched off; `localbeat-server` drop-in RequiresMountsFor=/srv/music.
+- **The Mac Mini setup:** Macmini6,2 (i7-3615QM, 8 GB, 1 TB SSD), host
+  `LocalBeatServer`. Personal LAN/WAN IPs, MAC address, router details, and
+  DDNS hostname live in `CLAUDE.local.md` (gitignored). Base system by
+  **`host/setup.sh`** (idempotent): LVM root 100 GB, `fedora/music` 800 GB XFS
+  at `/srv/music` (nofail), SSH keys only, no root; firewalld zone
+  FedoraServer: SSH from home LAN only, Cockpit closed; power on after a power
+  cut (`power-on-after-power-cut.service`: HM77 register 0xa4 bit 0 clear);
+  Cockpit, Bluetooth, ModemManager, VM guest tools, iSCSI, multipath switched
+  off; `localbeat-server` drop-in `RequiresMountsFor=/srv/music`.
   Fan control: **`host/macfan`** + `macfan.service` (installed by setup.sh).
   Under Linux the SMC keeps the fan at 1800 RPM however hot the CPU gets
   (85-90 °C under full conversion load), and mbpfan left Fedora after 42; it
@@ -50,48 +48,22 @@ here, update that note too (and the other way round).
   temperature: 1800 RPM up to 55 °C, linear to 5500 at 80 °C, down only 400
   RPM at a time; back to 1800 on stop. With it the full conversion holds
   ~79 °C at ~5000 RPM.
-  Fan: read 0 RPM after the SSD swap (cable); fixed 2026-11-13, ~1800 RPM
-  at idle, CPU 47 °C idle (`sensors`; fan in
-  /sys/devices/platform/applesmc.768/hwmon/hwmon*/fan1_input)
-- **Remote access: WireGuard, never open SSH.** Working from mobile data
-  since 2026-11-13. Server tunnel address 10.8.0.1/24; one peer (key) per
-  phone; split tunnel on the phones (`AllowedIPs = 10.8.0.1/32`, LocalBeat
-  only). Configs: `docs/wireguard.md`.
-  - Router: an **ASUS RT-AX55** (firmware 3.0.0.4.386_53370; reset to
-    factory 2026-11-13, new admin password with the user), the Fios line
-    straight into it: public IPv4 203.0.113.10 on its WAN, no CGNAT, 200/200
-    Mbps. WAN → Virtual Server / Port Forwarding: UDP 51820 →
-    192.168.1.10:51820 (not the Firewall page: its inbound rules are
-    IPv6 only). The Mac's MAC for a DHCP reservation: 00:11:22:33:44:55.
-  - On the Mac: `wg-quick@wg0` and firewalld rules from `host/setup.sh`;
-    phones added with **`sudo localbeat-people add NAME [--endpoint HOST]`**
-    (also `remove`, `list`): next free 10.8.0.N, preshared key, `wg
+- **Remote access: WireGuard, never open SSH.** Server tunnel address
+  `10.8.0.1/24`; one peer (key) per phone/computer; split tunnel on clients
+  (`AllowedIPs = 10.8.0.1/32`, LocalBeat only). Configs: `docs/wireguard.md`.
+  - Router forwards UDP `51820` to the server's LAN IP.
+  - On the server: `wg-quick@wg0` and firewalld rules from `host/setup.sh`;
+    clients added with **`sudo localbeat-people add NAME [--endpoint HOST]`**
+    (also `remove`, `list`): next free `10.8.0.N`, preshared key, `wg
     syncconf`, the phone's config shown once as a QR code, its private key
-    never on disk. Also the person's LocalBeat login (see "Logins" below).
-    Endpoint kept in /etc/localbeat/wireguard-endpoint (now
-    `vpn.example.com`). People: `my-phone` 10.8.0.2.
-  - The server listens on 0.0.0.0:4533; firewalld lets 4533 in from
-    192.168.1.0/24 and 10.8.0.0/24 only; the router forwards only UDP 51820.
-  - Lessons: WireGuard sends nothing until an app sends to 10.8.0.1 through
-    the tunnel (the toggle being on proves nothing; LocalBeat's address must
-    be `http://10.8.0.1:4533` and the app included). Quick test from the
-    phone: tunnel for all apps, browser at `http://10.8.0.1:4533/rest/ping`
-    (a login error = the tunnel works). Without root on the Mac, the tunnel's
-    traffic counters are readable: /sys/class/net/wg0/statistics/rx_packets.
+    never on disk. Endpoint kept in `/etc/localbeat/wireguard-endpoint`.
+  - The server listens on `0.0.0.0:4533`; firewalld lets `4533` in from the
+    home LAN and `10.8.0.0/24` only; the router forwards only UDP `51820`.
   - **One address everywhere: `http://10.8.0.1:4533` with the tunnel on.**
-    At home the ASUS loops the public address back inside (NAT loopback:
-    `wg show` shows the phone's endpoint as 192.168.1.1), so the tunnel
-    works on home Wi-Fi too; LocalBeat needs no second address. (A laptop
-    test sending to the public address seemed to show no loopback; it most
-    likely ran before the forward was saved.) The LAN address
-    (192.168.1.10:4533) still works at home without the tunnel
-- **Dynamic DNS: the ASUS router's own** (decided 2026-11-13, replacing the
-  Route 53 plan: free, and the user uses AWS at work, not at home). Name
-  **`vpn.example.com`**, kept up to date by the router itself (WAN →
-  DDNS, server WWW.ASUS.COM); nothing runs on the Mac. Trade-offs: depends
-  on ASUS and this router (a new router brand = a new name and new phone
-  endpoints); ASUS learns the home's public IP. Phones look the name up when
-  the tunnel starts: after an IP change, turn the tunnel off and on once
+    With router NAT loopback, the tunnel works on home Wi-Fi too; the LAN
+    address (`<server>:4533`) still works at home without the tunnel.
+- **Dynamic DNS:** updated by the router (no daemon needed on the server);
+  hostname stored in `/etc/localbeat/wireguard-endpoint`.
 - **Library:** FLAC only, the master copies, pushed from the laptop by
   CDRipPipeline (LocalBeat Studio, formerly ripshelf) over SSH on the LAN. No stored Opus copies.
 - **Opus on demand:** made when the phone asks for a song, with

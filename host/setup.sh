@@ -30,7 +30,7 @@ MUSIC_PORT=4533          # the LocalBeat server (server.toml "listen")
 WG_SERVER_IP=10.8.0.1    # the Mac in the tunnel; phones get 10.8.0.2, .3, ...
 WG_PORT=51820            # forwarded by the router
 ADMIN_PORT=8443          # the admin page, home network only
-OWNER=${SUDO_USER:-musicuser}   # owns the music (pushes from the laptop log in as them)
+OWNER=${SUDO_USER:?run with sudo as the user who owns the music}   # owns the music (pushes from the laptop log in as them)
 HERE=$(cd "$(dirname "$0")" && pwd)   # macfan, localbeat-people, -admin and -writers come from here
 
 step() { printf '\n==> %s\n' "$*"; }

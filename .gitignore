@@ -4,3 +4,10 @@
 *private*
 wg*.conf
 *.swp
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local machine notes (not shared in git)
+CLAUDE.local.md
