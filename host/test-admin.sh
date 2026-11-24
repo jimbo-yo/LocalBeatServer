@@ -14,13 +14,15 @@ ssh-keygen -q -t ed25519 -N '' -f hostkey
 export WG_CONF=$T/wg0.conf ENDPOINT_FILE=$T/endpoint PEOPLE_DIR=$T/people USERS_FILE=$T/users NO_SYNC=1
 export PEOPLE_CMD=$D/localbeat-people PASSWORD_FILE=$T/pw CERT=$T/c.crt KEY=$T/c.key
 export WRITERS_CMD=$D/localbeat-writers KEYS_FILE=$T/authorized_keys LAN=192.168.1.0/24 LIBRARY=$T/music \
-    RRSYNC=/bin/true MUSIC_DIR=$T/music HOST_KEY_FILE=$T/hostkey.pub REQUESTS_DIR=$T/requests
+    RRSYNC=/bin/true MUSIC_DIR=$T/music HOST_KEY_FILE=$T/hostkey.pub REQUESTS_DIR=$T/requests INVITES_DIR=$T/invites
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=test \
     -keyout c.key -out c.crt 2>/dev/null
 python3 -I -c "import importlib.util as u, importlib.machinery as m; l=m.SourceFileLoader('a','$D/localbeat-admin'); mod=u.module_from_spec(u.spec_from_loader('a',l)); l.exec_module(mod); open('$T/pw','w').write(mod.hash_password('correct horse')+chr(10))"
-python3 -I "$D/localbeat-admin" serve --listen 127.0.0.1:18443 2>admin.log &
+python3 -I "$D/localbeat-admin" serve --listen 127.0.0.1:18443 --claim-listen 127.0.0.1:18444 --tunnel-admin-listen 127.0.0.1:18445 2>admin.log &
 PID=$!; sleep 1
 U=https://127.0.0.1:18443
+UC=http://127.0.0.1:18444
+UA=http://127.0.0.1:18445
 c() { curl -sk -o body -w "%{http_code}" "$@"; }
 pass=0; fail=0
 check() { if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1: got $2, want $3"; fi; }
@@ -136,6 +138,49 @@ check "removing dave drops his writer key" "$(c "${A[@]}" -d "csrf=$tok&name=dav
 check "  key gone" "$(grep -c 'localbeat-writer:dave$' authorized_keys)" 0
 check "removing erin drops her from the users file" "$(c "${A[@]}" -d "csrf=$tok&name=erin" $U/remove)" 303
 check "  sam's line gone, jim's kept" "$(grep -c 'sam' users)$(grep -cx 'jim: carol' users)" 01
+
+# ---- one-time onboarding invites (docs/onboarding.md) ----
+check "tunnel admin: unauthenticated /invites -> 401" "$(c $UA/invites)" 401
+check "tunnel admin: wrong password -> 401" "$(c "${J[@]}" -d '{"password":"nope"}' $UA/admin/login)" 401
+check "tunnel admin: login -> 200" "$(c "${J[@]}" -d '{"password":"correct horse"}' $UA/admin/login)" 200
+STOK=$(j 'd["session_token"]')
+check "tunnel admin: users lists jim" "$(c -H "Authorization: Bearer $STOK" $UA/users; j '"jim" in d')" "200True"
+check "tunnel admin: create listener invite -> 201" "$(c -H "Authorization: Bearer $STOK" "${J[@]}" -d '{"user":"sarah","role":"listener"}' $UA/invites)" 201
+IID=$(j 'd["id"]'); IURI=$(j 'd["uri"]')
+check "  invite URI starts with localbeat://join/" "$(echo "$IURI" | grep -c '^localbeat://join/')" 1
+check "  bootstrap peer added in 10.8.250.x" "$(grep -c "^# bootstrap: $IID$" wg0.conf)" 1
+ITOK=$(python3 -I -c "import base64,json,sys; p=sys.argv[1].split('localbeat://join/')[1]; p+='='*(-len(p)%4); print(json.loads(base64.urlsafe_b64decode(p))['t'])" "$IURI")
+check "tunnel admin: list invites shows it" "$(c -H "Authorization: Bearer $STOK" $UA/invites; j 'len(d)')" "2001"
+
+WGP1=$(wgpub)
+check "claim listener invite -> 200" "$(c "${J[@]}" -d '{"token":"'"$ITOK"'","wireguard_key":"'"$WGP1"'","device_kind":"phone","suggested_name":"Pixel 9"}' $UC/claim)" 200
+check "  auto-named sarah-pixel-9" "$(j 'd["name"]')" "sarah-pixel-9"
+check "  user is sarah" "$(j 'd["user"]')" "sarah"
+check "  idempotent retry with same WG key -> 200" "$(c "${J[@]}" -d '{"token":"'"$ITOK"'","wireguard_key":"'"$WGP1"'","device_kind":"phone","suggested_name":"Pixel 9"}' $UC/claim)" 200
+check "  different WG key during grace -> 410" "$(c "${J[@]}" -d '{"token":"'"$ITOK"'","wireguard_key":"'$(wgpub)'","device_kind":"phone","suggested_name":"Pixel 9"}' $UC/claim)" 410
+check "  DELETE /claim burns invite -> 204" "$(c -X DELETE -H "Authorization: Bearer $ITOK" $UC/claim)" 204
+check "  bootstrap peer removed" "$(grep -c "^# bootstrap: $IID$" wg0.conf)" 0
+check "  burned invite -> 404" "$(c "${J[@]}" -d '{"token":"'"$ITOK"'","wireguard_key":"'"$WGP1"'","device_kind":"phone"}' $UC/claim)" 404
+
+# Admin invite rejected for phone without burning, then claimed by Studio.
+check "create admin invite -> 201" "$(c -H "Authorization: Bearer $STOK" "${J[@]}" -d '{"user":"jim","role":"admin"}' $UA/invites)" 201
+AIID=$(j 'd["id"]'); AIURI=$(j 'd["uri"]')
+AITOK=$(python3 -I -c "import base64,json,sys; p=sys.argv[1].split('localbeat://join/')[1]; p+='='*(-len(p)%4); print(json.loads(base64.urlsafe_b64decode(p))['t'])" "$AIURI")
+check "admin invite rejected for phone -> 400" "$(c "${J[@]}" -d '{"token":"'"$AITOK"'","wireguard_key":"'$(wgpub)'","device_kind":"phone","suggested_name":"Pixel"}' $UC/claim)" 400
+check "admin invite claimed by studio -> 200" "$(c "${J[@]}" -d '{"token":"'"$AITOK"'","wireguard_key":"'$(wgpub)'","device_kind":"studio","suggested_name":"Surface","ssh_key":"'"$SSHPUB"'"}' $UC/claim)" 200
+check "  has writer object" "$(j '"writer" in d and d["role"] == "admin"')" True
+check "  ack admin invite -> 204" "$(c -X DELETE -H "Authorization: Bearer $AITOK" $UC/claim)" 204
+
+# Revoke unclaimed invite.
+check "create invite to revoke -> 201" "$(c -H "Authorization: Bearer $STOK" "${J[@]}" -d '{"user":"alex","role":"listener"}' $UA/invites)" 201
+RIID=$(j 'd["id"]')
+check "revoke invite -> 204" "$(c -X DELETE -H "Authorization: Bearer $STOK" $UA/invites/$RIID)" 204
+check "  revoked bootstrap peer gone" "$(grep -c "^# bootstrap: $RIID$" wg0.conf)" 0
+
+# Web UI invite creation renders QR + localbeat://join/ URI.
+check "web UI create invite -> 200" "$(c "${A[@]}" -d "csrf=$tok&user=sam" $U/invite/create)" 200
+check "  web UI shows QR SVG and invite URI" "$(grep -c '<svg' body)$(grep -c 'localbeat://join/' body)" 11
+
 kill $PID
 echo "--- admin log:"; cat admin.log
 echo "passed $pass, failed $fail"

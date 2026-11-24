@@ -36,6 +36,7 @@ CERT, KEY, REQUESTS_DIR, MUSIC_DIR, HOST_KEY_FILE.
 
 import argparse
 import base64
+import datetime
 import getpass
 import hashlib
 import hmac
@@ -48,6 +49,7 @@ import secrets
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -57,17 +59,25 @@ PASSWORD_FILE = os.environ.get("PASSWORD_FILE", "/etc/localbeat/admin-password")
 CERT = os.environ.get("CERT", "/etc/localbeat/admin.crt")
 KEY = os.environ.get("KEY", "/etc/localbeat/admin.key")
 REQUESTS_DIR = os.environ.get("REQUESTS_DIR", "/etc/localbeat/requests")
+INVITES_DIR = os.environ.get("INVITES_DIR", "/etc/localbeat/invites")
 MUSIC_DIR = os.environ.get("MUSIC_DIR", "/srv/music")
 HOST_KEY_FILE = os.environ.get("HOST_KEY_FILE", "/etc/ssh/ssh_host_ed25519_key.pub")
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 WG_KEY = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
 SSH_KEY = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]{60,80}={0,2}( [\x21-\x7e]{1,100})?$")
 REQUEST_ID = re.compile(r"^[0-9a-f]{16}$")
+INVITE_ID = re.compile(r"^inv-[0-9a-f]{12}$")
 CODE_LETTERS = "ACDEFGHJKMNPQRTUVWXY34679"  # nothing to mix up (0/O, 1/I/L, 5/S, 8/B)
 REQUEST_HOURS = 1
 MAX_WAITING = 5
+INVITE_TTL_SECS = 7 * 86400
+CLAIM_GRACE_SECS = 300
+ADMIN_SESSION_TTL_SECS = 3600
+WG_PORT = 51820
 CSRF = secrets.token_urlsafe(24)  # new on every start
 LISTEN_HOST = "127.0.0.1"  # set by serve(): the address writers push to
+ADMIN_SESSIONS = {}  # in-memory only: token -> expiry unix timestamp
+INVITE_LOCK = threading.Lock()
 
 
 def log(msg):
@@ -301,6 +311,272 @@ def approve(req, role, user=""):
     return None
 
 
+# ---- one-time onboarding invites (docs/onboarding.md) ----
+
+def iso_utc(ts):
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def invite_file(iid):
+    return os.path.join(INVITES_DIR, iid + ".json")
+
+
+def save_invite(inv):
+    os.makedirs(INVITES_DIR, mode=0o700, exist_ok=True)
+    path = invite_file(inv["id"])
+    old = os.umask(0o077)
+    try:
+        with open(path + ".new", "w") as f:
+            json.dump(inv, f)
+        os.replace(path + ".new", path)
+    finally:
+        os.umask(old)
+
+
+def drop_invite(iid):
+    people("bootstrap-remove", iid)
+    try:
+        os.remove(invite_file(iid))
+    except OSError:
+        pass
+
+
+def invite_expired(inv, now=None):
+    now = now or time.time()
+    if inv.get("state") == "claimed":
+        return now - inv.get("claimed_at", 0) > CLAIM_GRACE_SECS
+    return now > inv.get("expires", 0)
+
+
+def load_invite(iid):
+    if not INVITE_ID.match(iid or ""):
+        return None
+    try:
+        with open(invite_file(iid)) as f:
+            inv = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if invite_expired(inv):
+        drop_invite(iid)
+        return None
+    return inv
+
+
+def all_invites(include_claimed=False):
+    try:
+        names = sorted(os.listdir(INVITES_DIR))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        inv = load_invite(n[:-5])
+        if inv and (include_claimed or inv.get("state") == "active"):
+            out.append(inv)
+    out.sort(key=lambda x: x.get("created", 0), reverse=True)
+    return out
+
+
+def invite_summary(inv):
+    return {
+        "id": inv["id"],
+        "user": inv.get("user", ""),
+        "role": inv["role"],
+        "created_at": iso_utc(inv["created"]),
+        "expires_at": iso_utc(inv["expires"]),
+        "uri": inv["uri"],
+    }
+
+
+def lan_wg_endpoint():
+    return f"{LISTEN_HOST}:{WG_PORT}" if LISTEN_HOST and LISTEN_HOST != "127.0.0.1" else ""
+
+
+def create_invite_record(user, role):
+    user = (user or "").strip()
+    if user and not NAME.match(user):
+        return 400, {"error": "user: lowercase letters, digits and -, e.g. sarah"}
+    if role not in ("listener", "admin"):
+        return 400, {"error": "role: listener or admin"}
+    with INVITE_LOCK:
+        all_invites(include_claimed=True)  # sweep expired
+        iid = "inv-" + secrets.token_hex(6)
+        lan_ep = lan_wg_endpoint()
+        args = ["bootstrap-add", iid]
+        if lan_ep:
+            args += ["--lan-endpoint", lan_ep]
+        ok, out = people(*args)
+        if not ok:
+            return 500, {"error": f"couldn't create bootstrap tunnel: {out}"}
+        boot = json.loads(out)
+        token = base64.urlsafe_b64encode(secrets.token_bytes(24)).decode().rstrip("=")
+        payload = {
+            "v": 1,
+            "t": token,
+            "k": boot["private_key"],
+            "p": boot["preshared_key"],
+            "a": boot["address"],
+            "s": boot["server_key"],
+            "r": role,
+        }
+        if boot.get("endpoint_public"):
+            payload["e"] = boot["endpoint_public"]
+        if boot.get("endpoint_lan"):
+            payload["l"] = boot["endpoint_lan"]
+        b64 = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+        uri = f"localbeat://join/{b64}"
+        now = time.time()
+        inv = {
+            "id": iid,
+            "token_hash": token_hash(token),
+            "user": user,
+            "role": role,
+            "bootstrap_ip": boot["address"].split("/")[0],
+            "created": now,
+            "expires": now + INVITE_TTL_SECS,
+            "state": "active",
+            "uri": uri,
+        }
+        save_invite(inv)
+        log(f"created invite {iid} for user={user or '(own)'} role={role} bootstrap={inv['bootstrap_ip']}")
+        return 201, invite_summary(inv)
+
+
+def slugify_device(raw, fallback):
+    s = re.sub(r"[^a-z0-9]+", "-", (raw or "").lower()).strip("-")[:31]
+    if not s or not s[0].isalnum():
+        return fallback
+    return s
+
+
+def pick_unique_device_name(suggested, user, device_kind):
+    fallback = "phone" if device_kind == "phone" else "computer"
+    base = slugify_device(suggested, fallback)
+    if user and not base.startswith(user + "-") and base != user:
+        base = f"{user}-{base}"[:31].rstrip("-")
+    rows, _ = list_people()
+    taken = {r[0] for r in (rows or [])}
+    if base not in taken:
+        return base
+    for n in range(2, 1000):
+        suffix = f"-{n}"
+        cand = base[: 31 - len(suffix)].rstrip("-") + suffix
+        if cand not in taken:
+            return cand
+    return f"{fallback}-{secrets.token_hex(3)}"
+
+
+def find_invite_by_token(token):
+    if not isinstance(token, str) or not token:
+        return None
+    want = token_hash(token)
+    for inv in all_invites(include_claimed=True):
+        if hmac.compare_digest(inv.get("token_hash", ""), want):
+            return inv
+    return None
+
+
+def claim_invite_record(body, client_ip):
+    token = body.get("token")
+    wg = body.get("wireguard_key")
+    kind = body.get("device_kind") or "studio"
+    suggested = body.get("suggested_name") or ""
+    ssh = (body.get("ssh_key") or "").strip()
+    if not isinstance(wg, str) or not WG_KEY.match(wg):
+        return 400, {"error": "not a WireGuard public key"}
+    if kind not in ("phone", "studio"):
+        return 400, {"error": "device_kind: phone or studio"}
+    with INVITE_LOCK:
+        inv = find_invite_by_token(token)
+        if not inv:
+            return 404, {"error": "this invite has expired or was already used"}
+        # Enforce bootstrap IP match when coming over WireGuard (allow 127.0.0.1 in tests).
+        if client_ip != "127.0.0.1" and client_ip != inv.get("bootstrap_ip"):
+            return 403, {"error": "invite must be claimed from its own bootstrap tunnel"}
+        if inv.get("state") == "claimed":
+            if hmac.compare_digest(inv.get("claimed_wg_key", ""), wg):
+                return 200, inv["result"]
+            return 410, {"error": "this invite was already claimed by another device"}
+        role = inv["role"]
+        if role == "admin" and (kind != "studio" or not SSH_KEY.match(ssh)):
+            return 400, {"error": "This invite is for an admin computer (LocalBeat Studio)."}
+        user = inv.get("user", "")
+        name = pick_unique_device_name(suggested, user, kind)
+        lan_ep = lan_wg_endpoint()
+        add_args = ["add", name, "--public-key", wg, "--json"]
+        if user:
+            add_args += ["--user", user]
+        if lan_ep:
+            add_args += ["--lan-endpoint", lan_ep]
+        ok, out = people(*add_args)
+        if not ok:
+            return 500, {"error": f"couldn't add device: {out}"}
+        d = json.loads(out)
+        tun = d.get("tunnel") or {}
+        result = {
+            "name": name,
+            "user": user or name,
+            "role": role,
+            "tunnel": {
+                "address": tun["address"],
+                "server_key": tun["server_key"],
+                "preshared_key": tun["preshared_key"],
+                "endpoint_public": tun.get("endpoint_public"),
+                "endpoint_lan": tun.get("endpoint_lan"),
+                "allowed_ips": tun["allowed_ips"],
+            },
+            "music": {"server": d["server"], "login": name, "secret": d["secret"]},
+        }
+        if role == "admin":
+            ok, wout = writers("add", name, stdin=ssh + "\n")
+            hk = host_key_line()
+            if ok and not hk:
+                writers("remove", name)
+                ok, wout = False, f"no SSH host key in {HOST_KEY_FILE}"
+            if not ok:
+                people("remove", name)
+                return 500, {"error": f"couldn't add writer key: {wout}"}
+            result["writer"] = {"host": LISTEN_HOST, "user": music_owner()[0], "known_hosts": hk}
+        inv.update(state="claimed", claimed_at=time.time(), claimed_wg_key=wg, result=result)
+        save_invite(inv)
+        log(f"claimed invite {inv['id']} -> device={name} user={user or name} role={role}")
+        return 200, result
+
+
+def ack_claim_record(token):
+    with INVITE_LOCK:
+        inv = find_invite_by_token(token)
+        if not inv:
+            return 404
+        drop_invite(inv["id"])
+        log(f"invite {inv['id']} confirmed and burned")
+        return 204
+
+
+def is_admin_tunnel_ip(client_ip):
+    """True if client_ip is 127.0.0.1 (tests/co-located) or an admin device's WG IP."""
+    if client_ip == "127.0.0.1":
+        return True
+    rows, _ = list_people()
+    admins = writer_names()
+    for name, ip, *_ in (rows or []):
+        if ip == client_ip and name in admins:
+            return True
+    return False
+
+
+def check_admin_session(auth_header):
+    if not auth_header.startswith("Bearer "):
+        return False
+    tok = auth_header[7:]
+    now = time.time()
+    for k in [k for k, exp in ADMIN_SESSIONS.items() if exp < now]:
+        ADMIN_SESSIONS.pop(k, None)
+    exp = ADMIN_SESSIONS.get(tok)
+    return bool(exp and exp >= now)
+
+
 def qr_svg(text):
     r = subprocess.run(["qrencode", "-t", "SVG", "-m", "2", "-s", "6", "-o", "-"],
                        input=text, capture_output=True, text=True)
@@ -404,6 +680,52 @@ def requests_card(users=()):
             + "".join(trs) + "</table></div>")
 
 
+def invites_card(users=()):
+    invs = all_invites()
+    rows_html = []
+    for inv in invs:
+        who = inv.get("user") or "(own user)"
+        exp = iso_utc(inv["expires"])
+        actions = (
+            f'<a href="/invite?id={html.escape(inv["id"])}">Show QR</a> '
+            + form("/invite/revoke", "Revoke", inv["id"], "danger")
+        )
+        rows_html.append(
+            f'<tr><td><b>{html.escape(who)}</b></td><td>{html.escape(inv["role"])}</td>'
+            f'<td class="muted">{html.escape(exp)}</td><td class="actions">{actions}</td></tr>'
+        )
+    table = (
+        '<table><tr><th>User</th><th>Role</th><th>Expires</th><th></th></tr>' + "".join(rows_html) + "</table>"
+        if rows_html
+        else '<p class="muted">No active unclaimed invites.</p>'
+    )
+    return (
+        '<h2>Invite a device</h2><div class="card">'
+        '<p class="muted">Creates a single-use QR code and link (expires in 7 days) for a phone or LocalBeat Studio. Works at home and away.</p>'
+        + users_datalist(users)
+        + f'<form method="post" action="/invite/create" style="margin-bottom:12px">'
+        + f'<input type="hidden" name="csrf" value="{CSRF}">'
+        + f'{user_input("", "user, e.g. sarah")} '
+        + '<label style="margin:0 8px"><input type="checkbox" name="admin" value="1"> Admin (rips CDs)</label> '
+        + '<button class="primary">Create invite</button></form>'
+        + table
+        + "</div>"
+    )
+
+
+def invite_qr_page(inv):
+    who = html.escape(inv.get("user") or "new user")
+    uri = inv["uri"]
+    return page(
+        "Device invite - LocalBeat server",
+        f'<p class="sub">Single-use invite for <b>{who}</b> ({html.escape(inv["role"])}). Expires {html.escape(iso_utc(inv["expires"]))}.</p>'
+        f'<div class="card qr">{qr_svg(uri)}'
+        f'<p class="muted">Scan with LocalBeat on a phone, or copy and send this link to paste into LocalBeat or LocalBeat Studio:</p>'
+        f'<p><code>{html.escape(uri)}</code></p></div>'
+        f'<p><a href="/">&larr; Back to people</a></p>',
+    )
+
+
 def home_page(error=None, notice=None):
     rows, err = list_people()
     parts = ['<p class="sub">People who can use the music server.</p>']
@@ -412,6 +734,7 @@ def home_page(error=None, notice=None):
     if notice:
         parts.append(f'<p>{html.escape(notice)}</p>')
     users = user_names(rows)
+    parts.append(invites_card(users))
     parts.append(requests_card(users))
     if rows is None:
         parts.append(f'<p class="error">Could not list people: {html.escape(err)}</p>')
@@ -566,6 +889,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         if url.path == "/":
             self.send(200, home_page())
+        elif url.path == "/invite":
+            iid = urllib.parse.parse_qs(url.query).get("id", [""])[0]
+            inv = load_invite(iid)
+            if inv and inv.get("state") == "active":
+                self.send(200, invite_qr_page(inv))
+            else:
+                self.send(404, home_page(error="Invite not found or already used."))
         elif url.path == "/remove":
             name = urllib.parse.parse_qs(url.query).get("name", [""])[0]
             if NAME.match(name):
@@ -594,12 +924,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             log(f"refused a form with an old or missing token (from {self.client_address[0]})")
             self.send(403, home_page(error="The page was out of date (the admin service restarted?). Try again."))
             return
+        who = self.client_address[0]
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/invite/create":
+            user = fields.get("user", [""])[0].strip()
+            role = "admin" if fields.get("admin", [""])[0] == "1" else "listener"
+            code, res = create_invite_record(user, role)
+            if code != 201:
+                self.send(400, home_page(error=res.get("error", "couldn't create invite")))
+                return
+            inv = load_invite(res["id"])
+            self.send(200, invite_qr_page(inv))
+            return
+        if path == "/invite/revoke":
+            iid = fields.get("name", [""])[0].strip()
+            if not INVITE_ID.match(iid):
+                self.send(400, home_page(error="Invalid invite ID."))
+                return
+            with INVITE_LOCK:
+                drop_invite(iid)
+            log(f"revoked invite {iid} (from {who})")
+            self.send(303, "", headers=[("Location", "/?revoked")])
+            return
         name = fields.get("name", [""])[0].strip()
         if not NAME.match(name):
             self.send(400, home_page(error="Name: lowercase letters, digits and -, starting with a letter or digit (e.g. sam-pixel)."))
             return
-        who = self.client_address[0]
-        path = urllib.parse.urlsplit(self.path).path
         if path == "/add":
             ok, out = people("add", name, "--json")
             if not ok:
@@ -670,6 +1020,137 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send(404, page("Not found", "<p>Not found.</p>"))
 
 
+class JsonApiBase(http.server.BaseHTTPRequestHandler):
+    server_version = "localbeat-admin"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, status, obj):
+        data = (json.dumps(obj) if obj is not None else "").encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def read_json_body(self, limit=8192):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > limit:
+            self.send_json(413, {"error": "too big"})
+            return None
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+            assert isinstance(body, dict)
+            return body
+        except (ValueError, AssertionError):
+            self.send_json(400, {"error": "not JSON"})
+            return None
+
+
+class ClaimHandler(JsonApiBase):
+    """Plain HTTP claim API inside WireGuard (10.8.0.1:8444, bootstrap peers only)."""
+
+    def do_POST(self):
+        if urllib.parse.urlsplit(self.path).path != "/claim":
+            self.send_json(404, {"error": "not found"})
+            return
+        body = self.read_json_body()
+        if body is None:
+            return
+        self.send_json(*claim_invite_record(body, self.client_address[0]))
+
+    def do_DELETE(self):
+        if urllib.parse.urlsplit(self.path).path != "/claim":
+            self.send_json(404, {"error": "not found"})
+            return
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            self.send_json(401, {"error": "missing token"})
+            return
+        status = ack_claim_record(auth[7:])
+        self.send_json(status, None if status == 204 else {"error": "not found"})
+
+
+class TunnelAdminHandler(JsonApiBase):
+    """Plain HTTP admin invite API inside WireGuard (10.8.0.1:8445, admin peers + admin password)."""
+
+    def require_admin_peer(self):
+        if not is_admin_tunnel_ip(self.client_address[0]):
+            self.send_json(403, {"error": "admin device required"})
+            return False
+        return True
+
+    def require_session(self):
+        if not self.require_admin_peer():
+            return False
+        if not check_admin_session(self.headers.get("Authorization", "")):
+            self.send_json(401, {"error": "admin session expired"})
+            return False
+        return True
+
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/admin/login":
+            if not self.require_admin_peer():
+                return
+            body = self.read_json_body()
+            if body is None:
+                return
+            pw = body.get("password") or ""
+            if not isinstance(pw, str) or not check_password(pw):
+                log(f"wrong tunnel admin password from {self.client_address[0]}")
+                time.sleep(2)
+                self.send_json(401, {"error": "wrong admin password"})
+                return
+            tok = secrets.token_urlsafe(32)
+            exp = time.time() + ADMIN_SESSION_TTL_SECS
+            ADMIN_SESSIONS[tok] = exp
+            self.send_json(200, {"session_token": tok, "expires_at": iso_utc(exp)})
+            return
+        if path == "/invites":
+            if not self.require_session():
+                return
+            body = self.read_json_body()
+            if body is None:
+                return
+            self.send_json(*create_invite_record(body.get("user", ""), body.get("role", "listener")))
+            return
+        self.send_json(404, {"error": "not found"})
+
+    def do_GET(self):
+        if not self.require_session():
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/invites":
+            with INVITE_LOCK:
+                self.send_json(200, [invite_summary(i) for i in all_invites()])
+        elif path == "/users":
+            rows, _ = list_people()
+            self.send_json(200, user_names(rows))
+        else:
+            self.send_json(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        if not self.require_session():
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/invites/"):
+            iid = path.removeprefix("/invites/")
+            if not INVITE_ID.match(iid):
+                self.send_json(404, {"error": "not found"})
+                return
+            with INVITE_LOCK:
+                drop_invite(iid)
+            log(f"revoked invite {iid} via tunnel admin ({self.client_address[0]})")
+            self.send_json(204, None)
+        else:
+            self.send_json(404, {"error": "not found"})
+
+
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
@@ -680,12 +1161,22 @@ class Server(http.server.ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(listen):
+def serve(listen, claim_listen=None, tunnel_admin_listen=None):
     global LISTEN_HOST
     host, _, port = listen.rpartition(":")
     LISTEN_HOST = host
     if not os.path.exists(PASSWORD_FILE):
         sys.exit(f"No admin password yet: sudo localbeat-admin set-password")
+    if claim_listen:
+        ch, _, cp = claim_listen.rpartition(":")
+        csrv = Server((ch, int(cp)), ClaimHandler)
+        threading.Thread(target=csrv.serve_forever, daemon=True).start()
+        log(f"claim API on http://{claim_listen}")
+    if tunnel_admin_listen:
+        th, _, tp = tunnel_admin_listen.rpartition(":")
+        tsrv = Server((th, int(tp)), TunnelAdminHandler)
+        threading.Thread(target=tsrv.serve_forever, daemon=True).start()
+        log(f"tunnel admin API on http://{tunnel_admin_listen}")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(CERT, KEY)
@@ -700,12 +1191,14 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("serve")
     s.add_argument("--listen", default="127.0.0.1:8443", help="IP:PORT (the Mac's home-network address)")
+    s.add_argument("--claim-listen", default=None, help="IP:PORT inside WireGuard for POST/DELETE /claim (e.g. 10.8.0.1:8444)")
+    s.add_argument("--tunnel-admin-listen", default=None, help="IP:PORT inside WireGuard for admin Studio invites (e.g. 10.8.0.1:8445)")
     sub.add_parser("set-password")
     args = ap.parse_args()
     if args.cmd == "set-password":
         set_password()
     else:
-        serve(args.listen)
+        serve(args.listen, args.claim_listen, args.tunnel_admin_listen)
 
 
 if __name__ == "__main__":

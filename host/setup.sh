@@ -149,11 +149,18 @@ step "WireGuard: phones reach the server from anywhere"
 conf=/etc/wireguard/wg0.conf
 if [[ ! -f $conf ]]; then
     install -d -m700 /etc/wireguard
-    (umask 077; printf '[Interface]\nAddress = %s/24\nListenPort = %s\nPrivateKey = %s\n' \
+    (umask 077; printf '[Interface]\nAddress = %s/16\nListenPort = %s\nPrivateKey = %s\n' \
         "$WG_SERVER_IP" "$WG_PORT" "$(wg genkey)" >"$conf")
     did "$conf made (new key for the Mac)"
 else
-    ok "$conf exists"
+    # Upgrade /24 -> /16 so 10.8.250.0/24 bootstrap invite peers share wg0.
+    if grep -qE "^Address *= *${WG_SERVER_IP}/24$" "$conf"; then
+        sed -i "s|^Address *= *${WG_SERVER_IP}/24$|Address = ${WG_SERVER_IP}/16|" "$conf"
+        systemctl restart wg-quick@wg0 2>/dev/null || true
+        did "$conf upgraded to /16 (for bootstrap invite peers)"
+    else
+        ok "$conf exists"
+    fi
 fi
 if ! systemctl is-enabled --quiet wg-quick@wg0; then
     systemctl enable --now wg-quick@wg0
@@ -174,6 +181,17 @@ if ! firewall-cmd --permanent --zone="$zone" --query-rich-rule="$rule" &>/dev/nu
     firewall-cmd --permanent --zone="$zone" --add-rich-rule="$rule" >/dev/null
     changed=yes
 fi
+# Bootstrap invite peers (10.8.250.0/24) may reach ONLY the claim port (8444).
+# Permanent admin peers (10.8.0.0/24) may reach the tunnel admin API (8445).
+for r in \
+    "rule family=\"ipv4\" source address=\"10.8.250.0/24\" port port=\"8444\" protocol=\"tcp\" accept" \
+    "rule family=\"ipv4\" source address=\"${WG_SERVER_IP%.*}.0/24\" port port=\"8445\" protocol=\"tcp\" accept"
+do
+    if ! firewall-cmd --permanent --zone="$zone" --query-rich-rule="$r" &>/dev/null; then
+        firewall-cmd --permanent --zone="$zone" --add-rich-rule="$r" >/dev/null
+        changed=yes
+    fi
+done
 if [[ $changed == yes ]]; then
     firewall-cmd --reload >/dev/null
     did "UDP $WG_PORT open; TCP $MUSIC_PORT from the tunnel"
@@ -248,13 +266,13 @@ unit=/etc/systemd/system/localbeat-admin.service
 read -r -d '' want_unit <<EOF || true
 [Unit]
 Description=LocalBeat admin page (add and remove people)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target wg-quick@wg0.service
 # Starts once there is an admin password: sudo localbeat-admin set-password
 ConditionPathExists=/etc/localbeat/admin-password
 
 [Service]
-ExecStart=/usr/local/sbin/localbeat-admin serve --listen $lan_ip:$ADMIN_PORT
+ExecStart=/usr/local/sbin/localbeat-admin serve --listen $lan_ip:$ADMIN_PORT --claim-listen $WG_SERVER_IP:8444 --tunnel-admin-listen $WG_SERVER_IP:8445
 Restart=on-failure
 RestartSec=5
 # Root, because adding a person changes WireGuard (via localbeat-people);

@@ -3,7 +3,9 @@
 # (key pair) for their phone and a login for LocalBeat. Installed by
 # host/setup.sh as /usr/local/sbin/localbeat-people.
 #
-#   sudo localbeat-people add NAME [--user USER] [--endpoint HOST] [--public-key KEY] [--json]
+#   sudo localbeat-people add NAME [--user USER] [--endpoint HOST] [--lan-endpoint HOST:PORT] [--public-key KEY] [--json]
+#   sudo localbeat-people bootstrap-add ID [--lan-endpoint HOST:PORT]
+#   sudo localbeat-people bootstrap-remove ID
 #   sudo localbeat-people login NAME [--json]
 #   sudo localbeat-people user NAME USER
 #   sudo localbeat-people remove NAME
@@ -51,6 +53,7 @@ PEOPLE_DIR=${PEOPLE_DIR:-/etc/localbeat/people}
 USERS_FILE=${USERS_FILE:-/etc/localbeat/users}
 SERVER_IP=10.8.0.1
 NET=10.8.0
+BOOTSTRAP_NET=10.8.250
 PORT=51820
 MUSIC_PORT=4533
 SERVER_URL="http://$SERVER_IP:$MUSIC_PORT"
@@ -179,7 +182,7 @@ cmd_list() {
     handshakes=""
     [[ -z ${NO_SYNC:-} ]] && handshakes=$(wg show wg0 latest-handshakes 2>/dev/null || true)
     {
-        awk '/^# person: /{name=$3} /^PublicKey/{key=$3} /^AllowedIPs/{print name, $3, key}' \
+        awk '/^# person: /{name=$3; in_person=1} /^# bootstrap: /{in_person=0} /^PublicKey/{if(in_person) key=$3} /^AllowedIPs/{if(in_person){print name, $3, key; in_person=0}}' \
             <(sed 's/ *= */ = /' "$WG_CONF")
         # Logins without a WireGuard peer (e.g. home only).
         for f in "$PEOPLE_DIR"/*; do
@@ -215,7 +218,7 @@ cmd_list() {
 }
 
 cmd_add() {
-    local name=$1 endpoint=${2:-} given_pub=${3:-} user=${4:-}
+    local name=$1 endpoint=${2:-} given_pub=${3:-} user=${4:-} lan_endpoint=${5:-}
     valid_name "$name"
     [[ -z $user ]] || valid_name "$user"
     if [[ -n $given_pub ]]; then
@@ -229,8 +232,12 @@ cmd_add() {
         mkdir -p "$(dirname "$ENDPOINT_FILE")"
         echo "$endpoint" >"$ENDPOINT_FILE"
     fi
-    [[ -s $ENDPOINT_FILE ]] || die "no endpoint yet: add --endpoint HOST (the home's DNS name)"
-    endpoint=$(<"$ENDPOINT_FILE")
+    if [[ -s $ENDPOINT_FILE ]]; then
+        endpoint=$(<"$ENDPOINT_FILE")
+    else
+        endpoint=""
+    fi
+    [[ -n $endpoint || -n $lan_endpoint ]] || die "no endpoint yet: add --endpoint HOST (the home's DNS name)"
 
     local used n ip=""
     used=$(grep -oE "^AllowedIPs *= *$NET\.[0-9]+" "$WG_CONF" | grep -oE '[0-9]+$' || true)
@@ -257,14 +264,21 @@ cmd_add() {
     sync_wg
     [[ -z $user ]] || set_user "$name" "$user"
 
-    local priv_line=""
+    local priv_line="" pub_ep_full="" pub_ep_json="null" lan_ep_json="null"
     [[ -n $priv ]] && priv_line="PrivateKey = $priv"$'\n'
-    WG_TEXT=$(printf '[Interface]\nAddress = %s/32\n%s\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nEndpoint = %s:%s\nAllowedIPs = %s/32\n' \
-        "$ip" "$priv_line" "$server_pub" "$psk" "$endpoint" "$PORT" "$SERVER_IP")
-    # The tunnel's parts, for --json (LocalBeat Studio builds its own config).
-    TUNNEL_JSON=$(printf '{"address": %s, "server_key": %s, "preshared_key": %s, "endpoint": %s, "allowed_ips": %s}' \
+    if [[ -n $endpoint ]]; then
+        pub_ep_full="$endpoint:$PORT"
+        pub_ep_json=$(json_str "$pub_ep_full")
+    fi
+    if [[ -n $lan_endpoint ]]; then
+        lan_ep_json=$(json_str "$lan_endpoint")
+    fi
+    WG_TEXT=$(printf '[Interface]\nAddress = %s/32\n%s\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nEndpoint = %s\nAllowedIPs = %s/32\n' \
+        "$ip" "$priv_line" "$server_pub" "$psk" "${pub_ep_full:-$lan_endpoint}" "$SERVER_IP")
+    # The tunnel's parts, for --json (LocalBeat Studio / LocalBeat onboarding).
+    TUNNEL_JSON=$(printf '{"address": %s, "server_key": %s, "preshared_key": %s, "endpoint": %s, "endpoint_public": %s, "endpoint_lan": %s, "allowed_ips": %s}' \
         "$(json_str "$ip/32")" "$(json_str "$server_pub")" "$(json_str "$psk")" \
-        "$(json_str "$endpoint:$PORT")" "$(json_str "$SERVER_IP/32")")
+        "$(json_str "${pub_ep_full:-$lan_endpoint}")" "$pub_ep_json" "$lan_ep_json" "$(json_str "$SERVER_IP/32")")
     if [[ -n $JSON ]]; then
         make_login "$name"
         return
@@ -295,11 +309,11 @@ cmd_remove() {
     if has_peer "$name"; then
         local tmp
         tmp=$(mktemp "$WG_CONF.XXXXXX")
-        # Drop from "# person: NAME" up to the next person (or the end), along
-        # with the blank line before it.
+        # Drop from "# person: NAME" up to the next person/bootstrap block (or the end),
+        # along with the blank line before it.
         awk -v who="# person: $name" '
             $0 == who {skip = 1; next}
-            /^# person: / {skip = 0; blank = 1}
+            /^# (person|bootstrap): / {skip = 0; blank = 1}
             skip {next}
             $0 == "" {blank = 1; next}
             {if (blank) print ""; blank = 0; print}' "$WG_CONF" >"$tmp"
@@ -324,23 +338,93 @@ cmd_user() {
     echo "$name is now $user's device: it shares $user's playlists."
 }
 
+# Isolated single-use bootstrap peer in 10.8.250.0/24 for invite claiming.
+cmd_bootstrap_add() {
+    local id=$1 lan_endpoint=${2:-}
+    [[ $id =~ ^[a-zA-Z0-9_-]{4,40}$ ]] || die "bad bootstrap id"
+    grep -qx "# bootstrap: $id" "$WG_CONF" && die "bootstrap $id already exists"
+
+    local endpoint=""
+    [[ -s $ENDPOINT_FILE ]] && endpoint=$(<"$ENDPOINT_FILE")
+    [[ -n $endpoint || -n $lan_endpoint ]] || die "no endpoint yet: set $ENDPOINT_FILE or pass --lan-endpoint"
+
+    local used n ip=""
+    used=$(grep -oE "^AllowedIPs *= *$BOOTSTRAP_NET\.[0-9]+" "$WG_CONF" | grep -oE '[0-9]+$' || true)
+    for ((n = 2; n < 255; n++)); do
+        grep -qx "$n" <<<"$used" || { ip="$BOOTSTRAP_NET.$n"; break; }
+    done
+    [[ -n $ip ]] || die "no free bootstrap tunnel address left"
+
+    local priv pub psk server_pub
+    priv=$(wg genkey)
+    pub=$(wg pubkey <<<"$priv")
+    psk=$(wg genpsk)
+    server_pub=$(grep -E '^PrivateKey' "$WG_CONF" | head -1 | sed 's/^PrivateKey *= *//' | wg pubkey)
+
+    printf '\n# bootstrap: %s\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\n' \
+        "$id" "$pub" "$psk" "$ip" >>"$WG_CONF"
+    sync_wg
+
+    local pub_ep_json="null" lan_ep_json="null"
+    [[ -n $endpoint ]] && pub_ep_json=$(json_str "$endpoint:$PORT")
+    [[ -n $lan_endpoint ]] && lan_ep_json=$(json_str "$lan_endpoint")
+    printf '{"address": %s, "private_key": %s, "preshared_key": %s, "server_key": %s, "endpoint_public": %s, "endpoint_lan": %s}\n' \
+        "$(json_str "$ip/32")" "$(json_str "$priv")" "$(json_str "$psk")" "$(json_str "$server_pub")" \
+        "$pub_ep_json" "$lan_ep_json"
+}
+
+cmd_bootstrap_remove() {
+    local id=$1
+    [[ $id =~ ^[a-zA-Z0-9_-]{4,40}$ ]] || die "bad bootstrap id"
+    grep -qx "# bootstrap: $id" "$WG_CONF" || return 0
+    local tmp
+    tmp=$(mktemp "$WG_CONF.XXXXXX")
+    awk -v who="# bootstrap: $id" '
+        $0 == who {skip = 1; next}
+        /^# (person|bootstrap): / {skip = 0; blank = 1}
+        skip {next}
+        $0 == "" {blank = 1; next}
+        {if (blank) print ""; blank = 0; print}' "$WG_CONF" >"$tmp"
+    chmod 600 "$tmp"
+    mv "$tmp" "$WG_CONF"
+    sync_wg
+}
+
 case ${1:-} in
     add)
         [[ $# -ge 2 ]] || usage
         name=$2; shift 2
         endpoint=""
+        lan_endpoint=""
         public_key=""
         user=""
         while (($#)); do
             case $1 in
                 --endpoint) endpoint=${2:?--endpoint HOST}; shift 2 ;;
+                --lan-endpoint) lan_endpoint=${2:?--lan-endpoint HOST:PORT}; shift 2 ;;
                 --public-key) public_key=${2:?--public-key KEY}; shift 2 ;;
                 --user) user=${2:?--user USER}; shift 2 ;;
                 --json) JSON=1; shift ;;
                 *) usage ;;
             esac
         done
-        cmd_add "$name" "$endpoint" "$public_key" "$user"
+        cmd_add "$name" "$endpoint" "$public_key" "$user" "$lan_endpoint"
+        ;;
+    bootstrap-add)
+        [[ $# -ge 2 ]] || usage
+        id=$2; shift 2
+        lan_endpoint=""
+        while (($#)); do
+            case $1 in
+                --lan-endpoint) lan_endpoint=${2:?--lan-endpoint HOST:PORT}; shift 2 ;;
+                *) usage ;;
+            esac
+        done
+        cmd_bootstrap_add "$id" "$lan_endpoint"
+        ;;
+    bootstrap-remove)
+        [[ $# -eq 2 ]] || usage
+        cmd_bootstrap_remove "$2"
         ;;
     user) [[ $# -eq 3 ]] || usage; cmd_user "$2" "$3" ;;
     login)
