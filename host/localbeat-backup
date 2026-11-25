@@ -1,0 +1,870 @@
+#!/usr/bin/env python3
+"""Encrypted, incremental library backup for LocalBeatServer.
+
+    sudo localbeat-backup init --repo REPO [options]
+    sudo localbeat-backup run [--force] [--no-prune] [--full]
+    sudo localbeat-backup check [--read-data-subset 1%]
+    localbeat-backup status [--json]
+    sudo localbeat-backup pause
+    sudo localbeat-backup resume
+    sudo localbeat-backup snapshots [--json]
+    sudo localbeat-backup restore SNAPSHOT --target DIR [--include PATH]
+
+Uses Restic for client-side encryption (AES-256-CTR + Poly1305-AES + scrypt),
+deduplication, snapshots, and integrity checks, and Rclone (optional) when
+REPO begins with "rclone:".
+
+During initial seeding, each `run` adds up to SEED_BATCH_GB of artist folders
+from FLAC/ and Miscellaneous/ and commits a real, restorable Restic snapshot
+(tagged "seeding"). Once 100% of folders are seeded, subsequent runs back up
+the full library tree (tagged "full") and apply retention pruning
+(7 daily / 4 weekly / 6 monthly).
+
+Standard library only. For tests, override paths via environment variables:
+BACKUP_CONF, BACKUP_PASSWORD_FILE, RCLONE_CONF, BACKUP_SEED_FILE,
+BACKUP_STATUS_FILE, BACKUP_LOCK_FILE, MUSIC_DIR, PLAYLISTS_DIR, USERS_FILE,
+RESTIC_BIN, RESTIC_CACHE_DIR, SEED_BATCH_BYTES, NO_SYSTEMD.
+"""
+
+import argparse
+import datetime
+import fcntl
+import getpass
+import grp
+import json
+import os
+import pwd
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+BACKUP_CONF = os.environ.get("BACKUP_CONF", "/etc/localbeat/backup.conf")
+BACKUP_PASSWORD_FILE = os.environ.get("BACKUP_PASSWORD_FILE", "/etc/localbeat/backup-password")
+RCLONE_CONF = os.environ.get("RCLONE_CONF", "/etc/localbeat/rclone.conf")
+BACKUP_SEED_FILE = os.environ.get("BACKUP_SEED_FILE", "/var/lib/localbeat/backup-seed.json")
+BACKUP_STATUS_FILE = os.environ.get("BACKUP_STATUS_FILE", "/var/lib/localbeat/backup-status.json")
+BACKUP_LOCK_FILE = os.environ.get("BACKUP_LOCK_FILE", "/run/localbeat-backup.lock")
+MUSIC_DIR = os.environ.get("MUSIC_DIR", "/srv/music")
+PLAYLISTS_DIR = os.environ.get("PLAYLISTS_DIR", "/var/lib/localbeat/playlists")
+USERS_FILE = os.environ.get("USERS_FILE", "/etc/localbeat/users")
+RESTIC_BIN = os.environ.get("RESTIC_BIN", "restic")
+RESTIC_CACHE_DIR = os.environ.get("RESTIC_CACHE_DIR", "")
+NO_SYSTEMD = bool(os.environ.get("NO_SYSTEMD", ""))
+
+DEFAULT_LIMIT_UPLOAD_KBS = 8000
+DEFAULT_SEED_BATCH_GB = 35.0
+DEFAULT_PACK_SIZE_MB = 64
+KEEP_DAILY = 7
+KEEP_WEEKLY = 4
+KEEP_MONTHLY = 6
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log(msg):
+    print(f"localbeat-backup: {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg, code=1):
+    log(msg)
+    sys.exit(code)
+
+
+def atomic_write(path, content, mode=0o644, group=None):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(tmp, mode)
+        if group and not NO_SYSTEMD and os.geteuid() == 0:
+            try:
+                gid = grp.getgrnam(group).gr_gid
+                os.chown(tmp, 0, gid)
+            except KeyError:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data, mode=0o644):
+    atomic_write(path, json.dumps(data, indent=2, sort_keys=True) + "\n", mode=mode)
+
+
+def load_conf():
+    if not os.path.isfile(BACKUP_CONF):
+        return None
+    conf = {
+        "REPO": "",
+        "LIMIT_UPLOAD_KBS": str(DEFAULT_LIMIT_UPLOAD_KBS),
+        "SEED_BATCH_GB": str(DEFAULT_SEED_BATCH_GB),
+        "PACK_SIZE_MB": str(DEFAULT_PACK_SIZE_MB),
+        "PAUSED": "0",
+    }
+    with open(BACKUP_CONF, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            conf[k] = v
+    return conf
+
+
+def save_conf(conf):
+    lines = [
+        "# LocalBeat encrypted backup configuration (managed by localbeat-backup)",
+        f"REPO={conf['REPO']}",
+        f"LIMIT_UPLOAD_KBS={conf.get('LIMIT_UPLOAD_KBS', DEFAULT_LIMIT_UPLOAD_KBS)}",
+        f"SEED_BATCH_GB={conf.get('SEED_BATCH_GB', DEFAULT_SEED_BATCH_GB)}",
+        f"PACK_SIZE_MB={conf.get('PACK_SIZE_MB', DEFAULT_PACK_SIZE_MB)}",
+        f"PAUSED={conf.get('PAUSED', '0')}",
+        "",
+    ]
+    atomic_write(BACKUP_CONF, "\n".join(lines), mode=0o640, group="localbeat")
+
+
+def conf_paused(conf):
+    return str(conf.get("PAUSED", "0")).strip().lower() in ("1", "true", "yes")
+
+
+def conf_int(conf, key, default):
+    try:
+        return int(conf.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def conf_float(conf, key, default):
+    try:
+        return float(conf.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def seed_batch_bytes(conf):
+    override = os.environ.get("SEED_BATCH_BYTES", "").strip()
+    if override:
+        try:
+            val = int(override)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    gb = conf_float(conf, "SEED_BATCH_GB", DEFAULT_SEED_BATCH_GB)
+    return max(1, int(gb * 1024 * 1024 * 1024))
+
+
+def restic_env(conf):
+    env = os.environ.copy()
+    env["RESTIC_REPOSITORY"] = conf["REPO"]
+    env["RESTIC_PASSWORD_FILE"] = BACKUP_PASSWORD_FILE
+    if os.path.isfile(RCLONE_CONF):
+        env["RCLONE_CONFIG"] = RCLONE_CONF
+    if RESTIC_CACHE_DIR:
+        os.makedirs(RESTIC_CACHE_DIR, exist_ok=True)
+        env["RESTIC_CACHE_DIR"] = RESTIC_CACHE_DIR
+    return env
+
+
+def run_restic(conf, args, capture=True, check=False):
+    cmd = [RESTIC_BIN] + list(args)
+    env = restic_env(conf)
+    if capture:
+        res = subprocess.run(cmd, env=env, text=True, capture_output=True)
+    else:
+        res = subprocess.run(cmd, env=env)
+    if check and res.returncode != 0:
+        err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        raise RuntimeError(f"restic {args[0]} failed: {err}")
+    return res
+
+
+def acquire_lock():
+    parent = os.path.dirname(os.path.abspath(BACKUP_LOCK_FILE))
+    os.makedirs(parent, exist_ok=True)
+    fd = open(BACKUP_LOCK_FILE, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fd.close()
+        return None
+    fd.seek(0)
+    fd.truncate()
+    fd.write(f"{os.getpid()}\n")
+    fd.flush()
+    return fd
+
+
+def is_locked():
+    if not os.path.exists(BACKUP_LOCK_FILE):
+        return False
+    try:
+        with open(BACKUP_LOCK_FILE, "r+", encoding="utf-8") as fd:
+            try:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+                return False
+            except BlockingIOError:
+                return True
+    except OSError:
+        return False
+
+
+def path_size_bytes(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_size
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def discover_music_units():
+    """Return sorted list of (rel_unit_key, abs_path, size_bytes) under FLAC & Miscellaneous."""
+    units = []
+    for sub in ("FLAC", "Miscellaneous"):
+        base = os.path.join(MUSIC_DIR, sub)
+        if not os.path.isdir(base):
+            continue
+        try:
+            entries = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.startswith("."):
+                continue
+            full = os.path.join(base, entry)
+            units.append((f"{sub}/{entry}", full, path_size_bytes(full)))
+    return units
+
+
+def metadata_paths():
+    paths = []
+    for p in (PLAYLISTS_DIR, USERS_FILE):
+        if os.path.exists(p):
+            paths.append(p)
+    return paths
+
+
+def full_backup_paths():
+    paths = []
+    for sub in ("FLAC", "Miscellaneous"):
+        p = os.path.join(MUSIC_DIR, sub)
+        if os.path.exists(p):
+            paths.append(p)
+    paths.extend(metadata_paths())
+    return paths
+
+
+def load_seed_state():
+    data = read_json(BACKUP_SEED_FILE)
+    if not isinstance(data, dict):
+        return {
+            "complete": False,
+            "included": [],
+            "total_units": 0,
+            "total_bytes": 0,
+            "included_bytes": 0,
+        }
+    data.setdefault("complete", False)
+    data.setdefault("included", [])
+    data.setdefault("total_units", 0)
+    data.setdefault("total_bytes", 0)
+    data.setdefault("included_bytes", 0)
+    return data
+
+
+def compute_seed_percent(seed):
+    if seed.get("complete"):
+        return 100.0
+    total_b = seed.get("total_bytes", 0)
+    inc_b = seed.get("included_bytes", 0)
+    if total_b > 0:
+        return round(min(100.0, (inc_b / total_b) * 100.0), 1)
+    total_u = seed.get("total_units", 0)
+    inc_u = len(seed.get("included", []))
+    if total_u > 0:
+        return round(min(100.0, (inc_u / total_u) * 100.0), 1)
+    return 0.0
+
+
+def base_status(conf, existing=None):
+    st = dict(existing) if isinstance(existing, dict) else {}
+    seed = load_seed_state()
+    configured = conf is not None and bool(conf.get("REPO"))
+    paused = conf_paused(conf) if configured else False
+    st.update({
+        "configured": configured,
+        "repo": conf["REPO"] if configured else None,
+        "paused": paused,
+        "seeded": bool(seed.get("complete", False)),
+        "seed_percent": compute_seed_percent(seed),
+        "seed_included_units": len(seed.get("included", [])),
+        "seed_total_units": int(seed.get("total_units", 0)),
+        "seed_included_bytes": int(seed.get("included_bytes", 0)),
+        "seed_total_bytes": int(seed.get("total_bytes", 0)),
+    })
+    st.setdefault("running", False)
+    st.setdefault("last_run_at", None)
+    st.setdefault("last_run_ok", None)
+    st.setdefault("last_error", None)
+    st.setdefault("last_snapshot_id", None)
+    st.setdefault("last_data_added_bytes", None)
+    st.setdefault("last_total_bytes", None)
+    st.setdefault("last_duration_secs", None)
+    st.setdefault("snapshot_count", 0)
+    st.setdefault("last_check_at", None)
+    st.setdefault("last_check_ok", None)
+    st.setdefault("last_check_error", None)
+    st["state"] = derive_state(st)
+    return st
+
+
+def derive_state(st):
+    if not st.get("configured"):
+        return "unconfigured"
+    if st.get("running"):
+        return "running"
+    if st.get("paused"):
+        return "paused"
+    if st.get("last_run_ok") is False:
+        return "error"
+    if st.get("last_run_at") is None:
+        return "configured"
+    if not st.get("seeded"):
+        return "seeding"
+    return "ok"
+
+
+def parse_rclone_remote(repo):
+    # Format: rclone:<remote>:<path> or rclone:<remote>:
+    rest = repo[len("rclone:"):]
+    if ":" not in rest:
+        die(f"invalid rclone repo '{repo}': expected rclone:<remote>:<path>")
+    remote = rest.split(":", 1)[0].strip()
+    if not remote:
+        die(f"invalid rclone repo '{repo}': missing remote name")
+    return remote
+
+
+def write_rclone_drive_conf(remote, token_json):
+    # Validate JSON token so typos fail fast.
+    try:
+        parsed = json.loads(token_json)
+        if not isinstance(parsed, dict):
+            raise ValueError("token must be a JSON object")
+        compact = json.dumps(parsed, separators=(",", ":"))
+    except ValueError as e:
+        die(f"invalid rclone token JSON: {e}")
+
+    existing_blocks = []
+    if os.path.isfile(RCLONE_CONF):
+        with open(RCLONE_CONF, "r", encoding="utf-8") as f:
+            cur_name = None
+            cur_lines = []
+            for line in f:
+                s = line.strip()
+                if s.startswith("[") and s.endswith("]"):
+                    if cur_name is not None:
+                        existing_blocks.append((cur_name, cur_lines))
+                    cur_name = s[1:-1].strip()
+                    cur_lines = [line]
+                else:
+                    cur_lines.append(line)
+            if cur_name is not None:
+                existing_blocks.append((cur_name, cur_lines))
+
+    kept = ["".join(lines).rstrip("\n") for name, lines in existing_blocks if name != remote]
+    new_block = "\n".join([
+        f"[{remote}]",
+        "type = drive",
+        "scope = drive",
+        f"token = {compact}",
+    ])
+    kept.append(new_block)
+    atomic_write(RCLONE_CONF, "\n\n".join(kept) + "\n", mode=0o600)
+
+
+def parse_restic_summary(stdout):
+    summary = {}
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if obj.get("message_type") == "summary":
+            summary = obj
+    return summary
+
+
+def query_snapshot_count(conf):
+    res = run_restic(conf, ["snapshots", "--json"])
+    if res.returncode != 0:
+        return None
+    try:
+        snaps = json.loads(res.stdout or "[]")
+        if isinstance(snaps, list):
+            return len(snaps)
+    except ValueError:
+        pass
+    return None
+
+
+def enable_timers_if_present():
+    if NO_SYSTEMD or os.geteuid() != 0:
+        return
+    if not shutil.which("systemctl"):
+        return
+    for unit in ("localbeat-backup.timer", "localbeat-backup-check.timer"):
+        unit_path = f"/etc/systemd/system/{unit}"
+        if os.path.exists(unit_path):
+            subprocess.run(["systemctl", "enable", "--now", unit], check=False)
+
+
+# ---- subcommands ----
+
+def cmd_init(args):
+    if not args.repo or not args.repo.strip():
+        die("--repo is required")
+    repo = args.repo.strip()
+
+    if repo.startswith("rclone:"):
+        remote = parse_rclone_remote(repo)
+        token = args.rclone_token
+        if not token and not os.path.isfile(RCLONE_CONF) and sys.stdin.isatty():
+            print(f"Paste the rclone JSON token for remote '{remote}' (from `rclone authorize \"drive\"`):")
+            token = input("Token JSON: ").strip()
+        if token:
+            write_rclone_drive_conf(remote, token)
+            log(f"wrote rclone remote [{remote}] to {RCLONE_CONF}")
+
+    generated_pw = None
+    if args.password is not None:
+        pw = args.password.strip()
+    elif args.password_file:
+        with open(args.password_file, "r", encoding="utf-8") as f:
+            pw = f.read().strip()
+    elif os.path.isfile(BACKUP_PASSWORD_FILE) and not args.force:
+        with open(BACKUP_PASSWORD_FILE, "r", encoding="utf-8") as f:
+            pw = f.read().strip()
+    else:
+        pw = secrets.token_urlsafe(32)
+        generated_pw = pw
+
+    if not pw:
+        die("repository password cannot be empty")
+    atomic_write(BACKUP_PASSWORD_FILE, pw + "\n", mode=0o600)
+
+    conf = {
+        "REPO": repo,
+        "LIMIT_UPLOAD_KBS": str(args.limit_upload_kbs),
+        "SEED_BATCH_GB": str(args.seed_batch_gb),
+        "PACK_SIZE_MB": str(args.pack_size_mb),
+        "PAUSED": "0",
+    }
+    save_conf(conf)
+
+    # Check if repo is already initialized (supports re-attaching an existing repo).
+    probe = run_restic(conf, ["cat", "config"])
+    if probe.returncode == 0:
+        log(f"attached to existing restic repository: {repo}")
+    else:
+        init_res = run_restic(conf, ["init"])
+        if init_res.returncode != 0:
+            err = (init_res.stderr or init_res.stdout or "").strip()
+            die(f"restic init failed: {err}")
+        log(f"initialized new restic repository: {repo}")
+
+    if args.force or not os.path.exists(BACKUP_SEED_FILE):
+        units = discover_music_units()
+        seed = {
+            "complete": False,
+            "included": [],
+            "total_units": len(units),
+            "total_bytes": sum(u[2] for u in units),
+            "included_bytes": 0,
+        }
+        write_json(BACKUP_SEED_FILE, seed, mode=0o644)
+
+    existing_status = read_json(BACKUP_STATUS_FILE)
+    snap_count = query_snapshot_count(conf)
+    st = base_status(conf, existing_status if not args.force else None)
+    if snap_count is not None:
+        st["snapshot_count"] = snap_count
+    write_json(BACKUP_STATUS_FILE, st, mode=0o644)
+
+    enable_timers_if_present()
+
+    if generated_pw:
+        print("=" * 68)
+        print("IMPORTANT: Save this Restic backup password in your password manager!")
+        print("Without it, encrypted backups cannot be restored.")
+        print(f"Password: {generated_pw}")
+        print(f"Saved on server at: {BACKUP_PASSWORD_FILE} (mode 600)")
+        print("=" * 68)
+
+
+def cmd_run(args):
+    conf = load_conf()
+    if not conf or not conf.get("REPO"):
+        die(f"backup not configured ({BACKUP_CONF} missing); run `localbeat-backup init` first")
+    if not os.path.isfile(BACKUP_PASSWORD_FILE):
+        die(f"password file missing: {BACKUP_PASSWORD_FILE}")
+
+    if conf_paused(conf) and not args.force:
+        st = base_status(conf, read_json(BACKUP_STATUS_FILE))
+        st["running"] = False
+        st["state"] = derive_state(st)
+        write_json(BACKUP_STATUS_FILE, st, mode=0o644)
+        log("backup is paused; skipping run (use --force to override)")
+        return
+
+    lock_fd = acquire_lock()
+    if lock_fd is None:
+        log("another backup or check is already running; skipping")
+        return
+
+    try:
+        st = base_status(conf, read_json(BACKUP_STATUS_FILE))
+        st["running"] = True
+        st["state"] = "running"
+        write_json(BACKUP_STATUS_FILE, st, mode=0o644)
+
+        seed = load_seed_state()
+        was_seeded = bool(seed.get("complete", False))
+        do_full = was_seeded or args.full
+
+        units = discover_music_units()
+        unit_map = {k: (p, sz) for k, p, sz in units}
+        total_units = len(units)
+        total_bytes = sum(sz for _, _, sz in units)
+
+        if do_full:
+            paths = full_backup_paths()
+            tag = "full"
+            new_included = [k for k, _, _ in units]
+            new_included_bytes = total_bytes
+            will_complete = True
+        else:
+            prev_included = [k for k in seed.get("included", []) if k in unit_map]
+            prev_set = set(prev_included)
+            remaining = [(k, p, sz) for k, p, sz in units if k not in prev_set]
+
+            batch_limit = seed_batch_bytes(conf)
+            added = []
+            added_bytes = 0
+            for k, _p, sz in remaining:
+                if added and added_bytes + sz > batch_limit:
+                    break
+                added.append(k)
+                added_bytes += sz
+                if added_bytes >= batch_limit:
+                    break
+
+            new_included = prev_included + added
+            new_included_bytes = sum(unit_map[k][1] for k in new_included)
+            will_complete = (len(new_included) >= total_units)
+            paths = metadata_paths() + [unit_map[k][0] for k in new_included]
+            tag = "seeding"
+
+        if not paths:
+            die("nothing to back up: none of the configured source paths exist")
+
+        restic_args = [
+            "backup",
+            "--json",
+            "--pack-size", str(conf_int(conf, "PACK_SIZE_MB", DEFAULT_PACK_SIZE_MB)),
+            "--tag", tag,
+        ]
+        limit_kbs = conf_int(conf, "LIMIT_UPLOAD_KBS", DEFAULT_LIMIT_UPLOAD_KBS)
+        if limit_kbs > 0:
+            restic_args += ["--limit-upload", str(limit_kbs)]
+        restic_args += paths
+
+        t0 = time.monotonic()
+        res = run_restic(conf, restic_args)
+        duration = round(time.monotonic() - t0, 2)
+
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or f"restic exited {res.returncode}").strip()
+            # Keep last error concise (last 500 chars)
+            if len(err) > 500:
+                err = err[-500:]
+            st = base_status(conf, read_json(BACKUP_STATUS_FILE))
+            st["running"] = False
+            st["last_run_at"] = utc_now()
+            st["last_run_ok"] = False
+            st["last_error"] = err
+            st["last_duration_secs"] = duration
+            st["state"] = derive_state(st)
+            write_json(BACKUP_STATUS_FILE, st, mode=0o644)
+            die(f"backup failed: {err}")
+
+        summary = parse_restic_summary(res.stdout)
+
+        # Persist updated seed progress only after Restic commits the snapshot.
+        seed_out = {
+            "complete": will_complete,
+            "included": new_included,
+            "total_units": total_units,
+            "total_bytes": total_bytes,
+            "included_bytes": new_included_bytes,
+        }
+        write_json(BACKUP_SEED_FILE, seed_out, mode=0o644)
+
+        # Retention pruning runs only on full snapshots once seeding was already complete.
+        prune_err = None
+        if do_full and not args.no_prune:
+            fres = run_restic(conf, [
+                "forget",
+                "--keep-daily", str(KEEP_DAILY),
+                "--keep-weekly", str(KEEP_WEEKLY),
+                "--keep-monthly", str(KEEP_MONTHLY),
+                "--prune",
+            ])
+            if fres.returncode != 0:
+                prune_err = (fres.stderr or fres.stdout or "forget/prune failed").strip()
+                log(f"warning: retention prune failed: {prune_err}")
+
+        snap_count = query_snapshot_count(conf)
+        st = base_status(conf, read_json(BACKUP_STATUS_FILE))
+        st["running"] = False
+        st["last_run_at"] = utc_now()
+        st["last_run_ok"] = prune_err is None
+        st["last_error"] = prune_err
+        st["last_snapshot_id"] = summary.get("snapshot_id") or st.get("last_snapshot_id")
+        if "data_added" in summary:
+            st["last_data_added_bytes"] = summary["data_added"]
+        if "total_bytes_processed" in summary:
+            st["last_total_bytes"] = summary["total_bytes_processed"]
+        st["last_duration_secs"] = summary.get("total_duration", duration)
+        if snap_count is not None:
+            st["snapshot_count"] = snap_count
+        st["state"] = derive_state(st)
+        write_json(BACKUP_STATUS_FILE, st, mode=0o644)
+
+        mode_label = "full" if do_full else f"seeding {st['seed_percent']}%"
+        log(f"backup ok ({mode_label}, snapshot={st['last_snapshot_id']}, snapshots={st['snapshot_count']})")
+        if prune_err is not None:
+            sys.exit(1)
+    finally:
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fd.close()
+
+
+def cmd_check(args):
+    conf = load_conf()
+    if not conf or not conf.get("REPO"):
+        die(f"backup not configured ({BACKUP_CONF} missing)")
+    if not os.path.isfile(BACKUP_PASSWORD_FILE):
+        die(f"password file missing: {BACKUP_PASSWORD_FILE}")
+
+    lock_fd = acquire_lock()
+    if lock_fd is None:
+        log("another backup or check is already running; skipping")
+        return
+
+    try:
+        subset = args.read_data_subset
+        restic_args = ["check"]
+        if subset:
+            restic_args.append(f"--read-data-subset={subset}")
+        res = run_restic(conf, restic_args)
+        ok = (res.returncode == 0)
+        err = None if ok else (res.stderr or res.stdout or f"exit {res.returncode}").strip()[-500:]
+
+        st = base_status(conf, read_json(BACKUP_STATUS_FILE))
+        st["last_check_at"] = utc_now()
+        st["last_check_ok"] = ok
+        st["last_check_error"] = err
+        st["state"] = derive_state(st)
+        write_json(BACKUP_STATUS_FILE, st, mode=0o644)
+
+        if not ok:
+            die(f"integrity check failed: {err}")
+        log(f"integrity check ok (subset={subset})")
+    finally:
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fd.close()
+
+
+def cmd_pause(args, paused_val):
+    conf = load_conf()
+    if not conf or not conf.get("REPO"):
+        die(f"backup not configured ({BACKUP_CONF} missing)")
+    conf["PAUSED"] = "1" if paused_val else "0"
+    save_conf(conf)
+    st = base_status(conf, read_json(BACKUP_STATUS_FILE))
+    st["running"] = is_locked()
+    st["state"] = derive_state(st)
+    write_json(BACKUP_STATUS_FILE, st, mode=0o644)
+    log("backup paused" if paused_val else "backup resumed")
+
+
+def fmt_bytes(n):
+    if n is None:
+        return "-"
+    val = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(val) < 1024.0 or unit == "TiB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def cmd_status(args):
+    conf = load_conf()
+    st = base_status(conf, read_json(BACKUP_STATUS_FILE))
+    # Reflect live lock state so stale "running: true" after a crash self-heals on read.
+    st["running"] = is_locked()
+    st["state"] = derive_state(st)
+    if args.json:
+        print(json.dumps(st, indent=2, sort_keys=True))
+        return
+    if not st["configured"]:
+        print("Backup: not configured (run `sudo localbeat-backup init --repo ...`)")
+        return
+    print(f"State:     {st['state']}")
+    print(f"Repo:      {st['repo']}")
+    print(f"Paused:    {'yes' if st['paused'] else 'no'}")
+    if st["seeded"]:
+        print("Seeding:   complete (100%)")
+    else:
+        print(
+            f"Seeding:   {st['seed_percent']}% "
+            f"({st['seed_included_units']}/{st['seed_total_units']} folders, "
+            f"{fmt_bytes(st['seed_included_bytes'])}/{fmt_bytes(st['seed_total_bytes'])})"
+        )
+    print(f"Last run:  {st['last_run_at'] or 'never'} (ok={st['last_run_ok']})")
+    print(f"Snapshots: {st['snapshot_count']} (latest={st['last_snapshot_id'] or '-'})")
+    print(f"Last check:{' '}{st['last_check_at'] or 'never'} (ok={st['last_check_ok']})")
+    if st.get("last_error"):
+        print(f"Error:     {st['last_error']}")
+
+
+def cmd_snapshots(args):
+    conf = load_conf()
+    if not conf or not conf.get("REPO"):
+        die(f"backup not configured ({BACKUP_CONF} missing)")
+    restic_args = ["snapshots"]
+    if args.json:
+        restic_args.append("--json")
+    res = run_restic(conf, restic_args, capture=False)
+    sys.exit(res.returncode)
+
+
+def cmd_restore(args):
+    conf = load_conf()
+    if not conf or not conf.get("REPO"):
+        die(f"backup not configured ({BACKUP_CONF} missing)")
+    os.makedirs(args.target, exist_ok=True)
+    restic_args = ["restore", args.snapshot, "--target", args.target]
+    for inc in args.include or []:
+        restic_args += ["--include", inc]
+    res = run_restic(conf, restic_args, capture=False)
+    sys.exit(res.returncode)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="localbeat-backup", description="Encrypted incremental backup for LocalBeatServer")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize backup configuration and Restic repository")
+    p_init.add_argument("--repo", required=True, help="Restic repository URI (e.g. rclone:gdrive:LocalBeatBackup or /mnt/backup)")
+    p_init.add_argument("--password", default=None, help="Explicit Restic repository password")
+    p_init.add_argument("--password-file", default=None, help="Read Restic repository password from file")
+    p_init.add_argument("--rclone-token", default=None, help="Rclone OAuth JSON token (from `rclone authorize \"drive\"`)")
+    p_init.add_argument("--limit-upload-kbs", type=int, default=DEFAULT_LIMIT_UPLOAD_KBS, help="Upload bandwidth limit in KB/s (0 = unlimited)")
+    p_init.add_argument("--seed-batch-gb", type=float, default=DEFAULT_SEED_BATCH_GB, help="Target GB per initial seeding batch")
+    p_init.add_argument("--pack-size-mb", type=int, default=DEFAULT_PACK_SIZE_MB, help="Restic pack size in MiB")
+    p_init.add_argument("--force", action="store_true", help="Regenerate password / reset seed state")
+
+    p_run = sub.add_parser("run", help="Run an incremental (or next seeding batch) backup")
+    p_run.add_argument("--force", action="store_true", help="Run even if paused")
+    p_run.add_argument("--no-prune", action="store_true", help="Skip retention forget/prune after full backup")
+    p_run.add_argument("--full", action="store_true", help="Back up entire library immediately (skip batch seeding)")
+
+    p_check = sub.add_parser("check", help="Verify repository integrity")
+    p_check.add_argument("--read-data-subset", default="1%", help="Subset of pack data to verify (default: 1%%)")
+
+    p_status = sub.add_parser("status", help="Show backup status")
+    p_status.add_argument("--json", action="store_true", help="Output status as JSON")
+
+    sub.add_parser("pause", help="Pause scheduled backups")
+    sub.add_parser("resume", help="Resume scheduled backups")
+
+    p_snaps = sub.add_parser("snapshots", help="List Restic snapshots")
+    p_snaps.add_argument("--json", action="store_true", help="Output snapshots as JSON")
+
+    p_restore = sub.add_parser("restore", help="Restore a snapshot to a target directory")
+    p_restore.add_argument("snapshot", help="Snapshot ID or 'latest'")
+    p_restore.add_argument("--target", required=True, help="Directory to restore into")
+    p_restore.add_argument("--include", action="append", help="Optional path filter(s) to restore")
+
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+    if args.cmd == "init":
+        cmd_init(args)
+    elif args.cmd == "run":
+        cmd_run(args)
+    elif args.cmd == "check":
+        cmd_check(args)
+    elif args.cmd == "status":
+        cmd_status(args)
+    elif args.cmd == "pause":
+        cmd_pause(args, True)
+    elif args.cmd == "resume":
+        cmd_pause(args, False)
+    elif args.cmd == "snapshots":
+        cmd_snapshots(args)
+    elif args.cmd == "restore":
+        cmd_restore(args)
+
+
+if __name__ == "__main__":
+    main()
