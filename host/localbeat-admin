@@ -58,7 +58,6 @@ WRITERS_CMD = os.environ.get("WRITERS_CMD", "/usr/local/bin/localbeat-writers")
 PASSWORD_FILE = os.environ.get("PASSWORD_FILE", "/etc/localbeat/admin-password")
 CERT = os.environ.get("CERT", "/etc/localbeat/admin.crt")
 KEY = os.environ.get("KEY", "/etc/localbeat/admin.key")
-REQUESTS_DIR = os.environ.get("REQUESTS_DIR", "/etc/localbeat/requests")
 INVITES_DIR = os.environ.get("INVITES_DIR", "/etc/localbeat/invites")
 APK_FILE = os.environ.get("APK_FILE", "/etc/localbeat/LocalBeat-Connected.apk")
 MUSIC_DIR = os.environ.get("MUSIC_DIR", "/srv/music")
@@ -66,11 +65,7 @@ HOST_KEY_FILE = os.environ.get("HOST_KEY_FILE", "/etc/ssh/ssh_host_ed25519_key.p
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 WG_KEY = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
 SSH_KEY = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]{60,80}={0,2}( [\x21-\x7e]{1,100})?$")
-REQUEST_ID = re.compile(r"^[0-9a-f]{16}$")
 INVITE_ID = re.compile(r"^inv-[0-9a-f]{12}$")
-CODE_LETTERS = "ACDEFGHJKMNPQRTUVWXY34679"  # nothing to mix up (0/O, 1/I/L, 5/S, 8/B)
-REQUEST_HOURS = 1
-MAX_WAITING = 5
 INVITE_TTL_SECS = 7 * 86400
 CLAIM_GRACE_SECS = 300
 ADMIN_SESSION_TTL_SECS = 3600
@@ -179,66 +174,8 @@ def writer_names():
     return {line.split("\t")[0] for line in out.splitlines() if line.strip()} if ok else set()
 
 
-# ---- join requests from LocalBeat Studio ----
-
-def request_file(rid):
-    return os.path.join(REQUESTS_DIR, rid + ".json")
-
-
-def save_request(req):
-    os.makedirs(REQUESTS_DIR, mode=0o700, exist_ok=True)
-    path = request_file(req["id"])
-    old = os.umask(0o077)
-    try:
-        with open(path + ".new", "w") as f:
-            json.dump(req, f)
-        os.replace(path + ".new", path)
-    finally:
-        os.umask(old)
-
-
-def expired(req):
-    since = req.get("approved_at") or req["created"]
-    return time.time() - since > REQUEST_HOURS * 3600
-
-
-def load_request(rid):
-    if not REQUEST_ID.match(rid or ""):
-        return None
-    try:
-        with open(request_file(rid)) as f:
-            req = json.load(f)
-    except (OSError, ValueError):
-        return None
-    if expired(req):
-        drop_request(rid)
-        return None
-    return req
-
-
-def drop_request(rid):
-    try:
-        os.remove(request_file(rid))
-    except OSError:
-        pass
-
-
-def all_requests():
-    try:
-        names = sorted(os.listdir(REQUESTS_DIR))
-    except OSError:
-        return []
-    reqs = (load_request(n[:-5]) for n in names if n.endswith(".json"))
-    return [r for r in reqs if r]
-
-
 def token_hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
-
-
-def new_code():
-    c = "".join(secrets.choice(CODE_LETTERS) for _ in range(6))
-    return f"{c[:3]}-{c[3:]}"
 
 
 def host_key_line():
@@ -248,69 +185,6 @@ def host_key_line():
     except (OSError, ValueError):
         return None
     return f"{LISTEN_HOST} {typ} {blob}"
-
-
-def new_request(body, ip):
-    """A join request from Studio: (status, answer)."""
-    name = body.get("name")
-    role = body.get("role")
-    computer = str(body.get("computer") or "")[:80]
-    wg = body.get("wireguard_key")
-    ssh = (body.get("ssh_key") or "").strip()
-    if not isinstance(name, str) or not NAME.match(name):
-        return 400, {"error": "name: lowercase letters, digits and -, e.g. my-laptop"}
-    if role not in ("listener", "admin"):
-        return 400, {"error": "role: listener or admin"}
-    if not isinstance(wg, str) or not WG_KEY.match(wg):
-        return 400, {"error": "not a WireGuard public key"}
-    if role == "admin" and not SSH_KEY.match(ssh):
-        return 400, {"error": "an admin needs an ssh-ed25519 public key"}
-    if not computer.isprintable():
-        computer = ""
-    # Whose device it is, as the computer suggests it; the admin decides.
-    user = body.get("user") or ""
-    if not isinstance(user, str) or (user and not NAME.match(user)):
-        return 400, {"error": "user: lowercase letters, digits and -, e.g. jim"}
-    rows, _ = list_people()
-    if rows and any(r[0] == name for r in rows):
-        return 409, {"error": f"{name} is already on the server: pick another name, or ask the admin to remove the old one"}
-    waiting = [r for r in all_requests() if r["state"] == "waiting"]
-    if any(r["name"] == name for r in waiting):
-        return 409, {"error": f"a request for {name} is already waiting"}
-    if len(waiting) >= MAX_WAITING:
-        return 429, {"error": "too many requests waiting: ask the admin to look at them first"}
-    token = secrets.token_urlsafe(24)
-    req = {"id": secrets.token_hex(8), "token": token_hash(token), "code": new_code(), "name": name,
-           "role": role, "computer": computer, "wireguard_key": wg, "ssh_key": ssh if role == "admin" else "",
-           "user": user, "ip": ip, "created": time.time(), "state": "waiting"}
-    save_request(req)
-    log(f"join request from {ip}: {name} ({role}), code {req['code']}")
-    return 201, {"id": req["id"], "token": token, "code": req["code"]}
-
-
-def approve(req, role, user=""):
-    """Makes the person (and the writer, for an admin), the device of `user`
-    if given; None or an error."""
-    name = req["name"]
-    ok, out = people("add", name, "--public-key", req["wireguard_key"], "--json", *(["--user", user] if user else []))
-    if not ok:
-        return out
-    d = json.loads(out)
-    result = {"name": name, "role": role, "user": user or name, "tunnel": d.get("tunnel"),
-              "music": {"server": d["server"], "login": name, "secret": d["secret"]}}
-    if role == "admin":
-        ok, out = writers("add", name, stdin=req["ssh_key"] + "\n")
-        hk = host_key_line()
-        if ok and not hk:
-            writers("remove", name)
-            ok, out = False, f"no SSH host key in {HOST_KEY_FILE}"
-        if not ok:
-            people("remove", name)  # all or nothing
-            return f"couldn't add the key that sends rips: {out}"
-        result["writer"] = {"host": LISTEN_HOST, "user": music_owner()[0], "known_hosts": hk}
-    req.update(state="approved", approved_at=time.time(), result=result)
-    save_request(req)
-    return None
 
 
 # ---- one-time onboarding invites (docs/onboarding.md) ----
@@ -653,35 +527,6 @@ def user_input(value, placeholder="whose device? e.g. jim"):
             f'pattern="[a-z0-9][a-z0-9\\-]{{0,30}}" autocomplete="off" style="width:11rem">')
 
 
-def requests_card(users=()):
-    waiting = [r for r in all_requests() if r["state"] == "waiting"]
-    if not waiting:
-        return ""
-    trs = []
-    for r in waiting:
-        mins = int((time.time() - r["created"]) // 60)
-        rid = f'<input type="hidden" name="id" value="{r["id"]}">'
-        role = "<b>admin</b> (rips CDs, sends them here)" if r["role"] == "admin" else "listener"
-        # One form: whose device it is, then how to approve it.
-        buttons = '<button class="primary" name="as" value="">Approve</button>'
-        if r["role"] == "admin":
-            buttons += ' <button name="as" value="listener">Approve as listener</button>'
-        actions = (f'<form class="inline" method="post" action="/approve">'
-                   f'<input type="hidden" name="csrf" value="{CSRF}">'
-                   f'<input type="hidden" name="name" value="{html.escape(r["name"])}">{rid}'
-                   f'{user_input(r.get("user", ""))} {buttons}</form>')
-        actions += " " + form("/deny", "Deny", r["name"], "danger", rid)
-        trs.append(f'<tr><td><b>{html.escape(r["name"])}</b><br><span class="muted">{html.escape(r["computer"] or "?")}'
-                   f' &middot; {html.escape(r["ip"])} &middot; {mins} min ago</span></td><td>{role}</td>'
-                   f'<td><code style="font-size:1.2rem">{html.escape(r["code"])}</code></td><td class="actions">{actions}</td></tr>')
-    return ('<h2>Waiting to join</h2><div class="card"><p class="muted">From LocalBeat Studio. Approve only if the code '
-            'matches the one on that computer\'s screen. <b>Whose device?</b> The user it belongs to: all of a user\'s '
-            'devices share their playlists (empty: a user of its own).</p>'
-            + users_datalist(users)
-            + '<table><tr><th>Name</th><th>Asks to be</th><th>Code</th><th></th></tr>'
-            + "".join(trs) + "</table></div>")
-
-
 def invites_card(users=()):
     invs = all_invites()
     rows_html = []
@@ -786,7 +631,6 @@ def home_page(error=None, notice=None):
     users = user_names(rows)
     parts.append(invites_card(users))
     parts.append(app_download_card())
-    parts.append(requests_card(users))
     if rows is None:
         parts.append(f'<p class="error">Could not list people: {html.escape(err)}</p>')
     elif not rows:
@@ -881,56 +725,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   headers=[("WWW-Authenticate", 'Basic realm="LocalBeat admin", charset="UTF-8"')])
         return False
 
-    # ---- the join API (no admin password; see the top of the file) ----
-
-    def send_json(self, status, obj):
-        self.send(status, json.dumps(obj) if obj is not None else "", "application/json")
-
-    def join_request(self):
-        """The request this call is about, if the token matches."""
-        rid = urllib.parse.urlsplit(self.path).path.removeprefix("/join/")
-        req = load_request(rid)
-        auth = self.headers.get("Authorization", "")
-        if not req or not auth.startswith("Bearer ") or not hmac.compare_digest(token_hash(auth[7:]), req["token"]):
-            self.send_json(404, {"error": "no such request (it may have expired after an hour)"})
-            return None
-        return req
-
-    def join_get(self):
-        req = self.join_request()
-        if not req:
-            return
-        if req["state"] == "approved":
-            self.send_json(200, {"state": "approved", **req["result"]})
-        else:
-            self.send_json(200, {"state": req["state"]})
-
-    def join_post(self):
-        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
-            self.send_json(415, {"error": "send JSON"})  # also stops plain HTML forms from other sites
-            return
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > 8192:
-            self.send_json(413, {"error": "too big"})
-            return
-        try:
-            body = json.loads(self.rfile.read(length) or b"{}")
-            assert isinstance(body, dict)
-        except (ValueError, AssertionError):
-            self.send_json(400, {"error": "not JSON"})
-            return
-        self.send_json(*new_request(body, self.client_address[0]))
-
-    def do_DELETE(self):
-        if not urllib.parse.urlsplit(self.path).path.startswith("/join/"):
-            self.send_json(404, {"error": "not found"})
-            return
-        req = self.join_request()
-        if req:
-            drop_request(req["id"])
-            log(f"join request for {req['name']} closed by the computer ({req['state']})")
-            self.send_json(204, None)
-
     def send_apk(self):
         try:
             st = os.stat(APK_FILE)
@@ -957,9 +751,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/app/localbeat.apk":
             self.send_apk()
             return
-        if path.startswith("/join/"):
-            self.join_get()
-            return
         if not self.authorised():
             return
         url = urllib.parse.urlsplit(self.path)
@@ -982,9 +773,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send(404, page("Not found", '<p>Not found. <a href="/">People</a></p>'))
 
     def do_POST(self):
-        if urllib.parse.urlsplit(self.path).path == "/join":
-            self.join_post()
-            return
         if not self.authorised():
             return
         # Only forms from this page: same origin, and this start's token.
@@ -1056,30 +844,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
             log(f"removed {name} (from {who})")
             self.send(303, "", headers=[("Location", "/?removed")])
-        elif path in ("/approve", "/deny"):
-            req = load_request(fields.get("id", [""])[0])
-            if not req or req["state"] != "waiting" or req["name"] != name:
-                self.send(400, home_page(error="That request isn't waiting any more (expired after an hour, or already answered)."))
-                return
-            if path == "/deny":
-                req["state"] = "denied"
-                save_request(req)
-                log(f"denied {name}'s request (from {who})")
-                self.send(200, home_page(notice=f"Denied {name}."))
-                return
-            role = "listener" if fields.get("as", [""])[0] == "listener" else req["role"]
-            user = fields.get("user", [""])[0].strip()
-            if user and not NAME.match(user):
-                self.send(400, home_page(error="Whose device: a user name, lowercase letters, digits and - (e.g. jim)."))
-                return
-            err = approve(req, role, user)
-            if err:
-                log(f"approve {name} failed: {err}")
-                self.send(400, home_page(error=err))
-                return
-            log(f"approved {name} as {role}, user {user or name} (from {who})")
-            self.send(200, home_page(notice=f"Approved {name} as {role}" + (f", {user}'s device" if user else "")
-                                     + ": their computer finishes setting itself up."))
         elif path == "/user":
             user = fields.get("user", [""])[0].strip()
             if not NAME.match(user):
