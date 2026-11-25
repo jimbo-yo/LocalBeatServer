@@ -14,7 +14,8 @@ ssh-keygen -q -t ed25519 -N '' -f hostkey
 export WG_CONF=$T/wg0.conf ENDPOINT_FILE=$T/endpoint PEOPLE_DIR=$T/people USERS_FILE=$T/users NO_SYNC=1
 export PEOPLE_CMD=$D/localbeat-people PASSWORD_FILE=$T/pw CERT=$T/c.crt KEY=$T/c.key
 export WRITERS_CMD=$D/localbeat-writers KEYS_FILE=$T/authorized_keys LAN=192.168.1.0/24 LIBRARY=$T/music \
-    RRSYNC=/bin/true MUSIC_DIR=$T/music HOST_KEY_FILE=$T/hostkey.pub REQUESTS_DIR=$T/requests INVITES_DIR=$T/invites
+    RRSYNC=/bin/true MUSIC_DIR=$T/music HOST_KEY_FILE=$T/hostkey.pub REQUESTS_DIR=$T/requests INVITES_DIR=$T/invites APK_FILE=$T/test.apk
+printf 'PK-fake-apk' > "$APK_FILE"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=test \
     -keyout c.key -out c.crt 2>/dev/null
 python3 -I -c "import importlib.util as u, importlib.machinery as m; l=m.SourceFileLoader('a','$D/localbeat-admin'); mod=u.module_from_spec(u.spec_from_loader('a',l)); l.exec_module(mod); open('$T/pw','w').write(mod.hash_password('correct horse')+chr(10))"
@@ -177,9 +178,11 @@ RIID=$(j 'd["id"]')
 check "revoke invite -> 204" "$(c -X DELETE -H "Authorization: Bearer $STOK" $UA/invites/$RIID)" 204
 check "  revoked bootstrap peer gone" "$(grep -c "^# bootstrap: $RIID$" wg0.conf)" 0
 
-# Web UI invite creation renders QR + localbeat://join/ URI.
+# Web UI invite creation renders QR + localbeat://join/ URI (plus APK download QR).
 check "web UI create invite -> 200" "$(c "${A[@]}" -d "csrf=$tok&user=sam" $U/invite/create)" 200
-check "  web UI shows QR SVG and invite URI" "$(grep -c '<svg' body)$(grep -c 'localbeat://join/' body)" 11
+check "  web UI shows QR SVGs and invite URI" "$(grep -c '<svg' body)$(grep -c 'localbeat://join/' body)" 21
+check "APK download works without auth -> 200" "$(c $U/app/localbeat.apk)" 200
+check "  APK body matches" "$(cat body)" "PK-fake-apk"
 
 kill $PID
 echo "--- admin log:"; cat admin.log
