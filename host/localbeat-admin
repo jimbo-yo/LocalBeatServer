@@ -60,6 +60,8 @@ CERT = os.environ.get("CERT", "/etc/localbeat/admin.crt")
 KEY = os.environ.get("KEY", "/etc/localbeat/admin.key")
 INVITES_DIR = os.environ.get("INVITES_DIR", "/etc/localbeat/invites")
 APK_FILE = os.environ.get("APK_FILE", "/etc/localbeat/LocalBeat-Connected.apk")
+BACKUP_CMD = os.environ.get("BACKUP_CMD", "/usr/local/sbin/localbeat-backup")
+BACKUP_STATUS_FILE = os.environ.get("BACKUP_STATUS_FILE", "/var/lib/localbeat/backup-status.json")
 MUSIC_DIR = os.environ.get("MUSIC_DIR", "/srv/music")
 HOST_KEY_FILE = os.environ.get("HOST_KEY_FILE", "/etc/ssh/ssh_host_ed25519_key.pub")
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
@@ -621,6 +623,88 @@ def invite_qr_page(inv):
     )
 
 
+def fmt_bytes(n):
+    if n is None:
+        return "-"
+    val = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(val) < 1024.0 or unit == "TiB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def backup_status():
+    if os.path.isfile(BACKUP_CMD):
+        try:
+            r = subprocess.run([BACKUP_CMD, "status", "--json"], text=True, capture_output=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                return json.loads(r.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    try:
+        with open(BACKUP_STATUS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"configured": False, "state": "unconfigured"}
+
+
+def backup_card():
+    st = backup_status()
+    if not st.get("configured"):
+        return (
+            '<h2>Encrypted backup</h2><div class="card muted">'
+            'Not configured yet. Run <code>sudo localbeat-backup init --repo rclone:gdrive:LocalBeatBackup</code> on the server.'
+            "</div>"
+        )
+    state = st.get("state", "unknown")
+    paused = bool(st.get("paused"))
+    running = bool(st.get("running"))
+    seeded = bool(st.get("seeded"))
+    seed_txt = (
+        "complete (100%)"
+        if seeded
+        else f"{st.get('seed_percent', 0)}% ({st.get('seed_included_units', 0)}/{st.get('seed_total_units', 0)} folders, "
+             f"{fmt_bytes(st.get('seed_included_bytes'))} / {fmt_bytes(st.get('seed_total_bytes'))})"
+    )
+    last_run = st.get("last_run_at") or "never"
+    if st.get("last_data_added_bytes") is not None and st.get("last_run_at"):
+        last_run += f" (+{fmt_bytes(st.get('last_data_added_bytes'))})"
+    snaps = st.get("snapshot_count", 0)
+    last_check = st.get("last_check_at") or "never"
+    if st.get("last_check_ok") is True:
+        last_check += " (ok)"
+    elif st.get("last_check_ok") is False:
+        last_check += " (failed)"
+    err_html = ""
+    if st.get("last_error"):
+        err_html = f'<p class="error">Last error: {html.escape(str(st["last_error"]))}</p>'
+    run_btn = (
+        '<button disabled>Running&hellip;</button>'
+        if running
+        else form("/backup/run", "Back up now", "", "primary")
+    )
+    pause_btn = (
+        form("/backup/resume", "Resume", "")
+        if paused
+        else form("/backup/pause", "Pause", "")
+    )
+    return (
+        '<h2>Encrypted backup</h2><div class="card">'
+        f'<dl>'
+        f'<dt>State</dt><dd><b>{html.escape(state)}</b></dd>'
+        f'<dt>Repository</dt><dd><code>{html.escape(str(st.get("repo") or "-"))}</code></dd>'
+        f'<dt>Initial seed</dt><dd>{html.escape(seed_txt)}</dd>'
+        f'<dt>Last run</dt><dd>{html.escape(last_run)}</dd>'
+        f'<dt>Snapshots</dt><dd>{int(snaps)}</dd>'
+        f'<dt>Last verify</dt><dd>{html.escape(last_check)}</dd>'
+        f'</dl>'
+        f'{err_html}'
+        f'<p>{run_btn} {pause_btn}</p>'
+        "</div>"
+    )
+
+
 def home_page(error=None, notice=None):
     rows, err = list_people()
     parts = ['<p class="sub">People who can use the music server.</p>']
@@ -631,6 +715,7 @@ def home_page(error=None, notice=None):
     users = user_names(rows)
     parts.append(invites_card(users))
     parts.append(app_download_card())
+    parts.append(backup_card())
     if rows is None:
         parts.append(f'<p class="error">Could not list people: {html.escape(err)}</p>')
     elif not rows:
@@ -799,6 +884,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             inv = load_invite(res["id"])
             self.send(200, invite_qr_page(inv))
+            return
+        if path == "/backup/run":
+            if not os.path.isfile(BACKUP_CMD):
+                self.send(400, home_page(error="localbeat-backup is not installed on this server."))
+                return
+            started = False
+            if not os.environ.get("NO_SYNC") and os.path.exists("/etc/systemd/system/localbeat-backup.service"):
+                r = subprocess.run(["systemctl", "start", "--no-block", "localbeat-backup.service"],
+                                   text=True, capture_output=True)
+                started = (r.returncode == 0)
+            if not started:
+                try:
+                    subprocess.Popen([BACKUP_CMD, "run", "--force"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    started = True
+                except OSError as e:
+                    self.send(400, home_page(error=f"Could not start backup: {e}"))
+                    return
+            log(f"backup triggered (from {who})")
+            self.send(200, home_page(notice="Backup started in the background. Refresh in a moment for progress."))
+            return
+        if path in ("/backup/pause", "/backup/resume"):
+            action = "pause" if path.endswith("/pause") else "resume"
+            if not os.path.isfile(BACKUP_CMD):
+                self.send(400, home_page(error="localbeat-backup is not installed on this server."))
+                return
+            r = subprocess.run([BACKUP_CMD, action], text=True, capture_output=True, timeout=10)
+            if r.returncode != 0:
+                err = (r.stderr or r.stdout or "failed").strip()
+                self.send(400, home_page(error=f"Backup {action} failed: {err}"))
+                return
+            log(f"backup {action}d (from {who})")
+            self.send(200, home_page(notice=f"Backups {action}d."))
             return
         if path == "/invite/revoke":
             iid = fields.get("name", [""])[0].strip()

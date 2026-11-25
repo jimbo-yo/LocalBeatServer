@@ -280,7 +280,7 @@ RestartSec=5
 # /etc/localbeat/requests), and the music owner's ~/.ssh, where approving an
 # admin computer adds its key (localbeat-writers, run as that owner).
 ProtectSystem=strict
-ReadWritePaths=/etc/wireguard /etc/localbeat
+ReadWritePaths=/etc/wireguard /etc/localbeat /var/lib/localbeat
 ProtectHome=tmpfs
 BindPaths=$owner_ssh
 PrivateTmp=yes

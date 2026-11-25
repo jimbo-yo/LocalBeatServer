@@ -45,7 +45,38 @@ pub async fn status(state: &Arc<AppState>) -> Value {
         Ok(text) => v["fastfetch"] = json!(text),
         Err(e) => v["fastfetchError"] = json!(e),
     }
+    if let Some(backup) = read_backup_status(Path::new(
+        &std::env::var("LOCALBEAT_BACKUP_STATUS")
+            .unwrap_or_else(|_| "/var/lib/localbeat/backup-status.json".to_string()),
+    )) {
+        v["backup"] = backup;
+    }
     v
+}
+
+/// Reads `/var/lib/localbeat/backup-status.json` (written atomically by
+/// `localbeat-backup`) and returns a camelCase summary for `getServerStatus`.
+fn read_backup_status(path: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let d: Value = serde_json::from_str(&raw).ok()?;
+    if !d["configured"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    Some(json!({
+        "state": d["state"].as_str().unwrap_or("unknown"),
+        "paused": d["paused"].as_bool().unwrap_or(false),
+        "running": d["running"].as_bool().unwrap_or(false),
+        "seeded": d["seeded"].as_bool().unwrap_or(false),
+        "seedPercent": d["seed_percent"].as_f64().unwrap_or(0.0),
+        "seedIncludedBytes": d["seed_included_bytes"].as_u64().unwrap_or(0),
+        "seedTotalBytes": d["seed_total_bytes"].as_u64().unwrap_or(0),
+        "lastRunAt": d["last_run_at"],
+        "lastRunOk": d["last_run_ok"],
+        "lastError": d["last_error"],
+        "snapshotCount": d["snapshot_count"].as_u64().unwrap_or(0),
+        "lastCheckAt": d["last_check_at"],
+        "lastCheckOk": d["last_check_ok"],
+    }))
 }
 
 /// Folders, disks and the conversion: reads the file system (blocking).
@@ -238,5 +269,28 @@ mod tests {
     #[test]
     fn strips_escapes() {
         assert_eq!(super::strip_ansi("\u{1b}[1;34mOS\u{1b}[0m: Fedora\n\n"), "OS: Fedora");
+    }
+
+    #[test]
+    fn reads_backup_status_json() {
+        let dir = std::env::temp_dir().join(format!("lb-status-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("backup-status.json");
+        assert!(super::read_backup_status(&p).is_none());
+
+        std::fs::write(&p, r#"{"configured":false,"state":"unconfigured"}"#).unwrap();
+        assert!(super::read_backup_status(&p).is_none());
+
+        std::fs::write(
+            &p,
+            r#"{"configured":true,"state":"seeding","paused":false,"running":false,"seeded":false,"seed_percent":42.5,"seed_included_bytes":1000,"seed_total_bytes":2500,"last_run_at":"2026-11-25T07:00:00Z","last_run_ok":true,"last_error":null,"snapshot_count":3,"last_check_at":"2026-11-24T08:00:00Z","last_check_ok":true}"#,
+        )
+        .unwrap();
+        let b = super::read_backup_status(&p).unwrap();
+        assert_eq!(b["state"], "seeding");
+        assert_eq!(b["seedPercent"], 42.5);
+        assert_eq!(b["snapshotCount"], 3);
+        assert_eq!(b["lastRunAt"], "2026-11-25T07:00:00Z");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

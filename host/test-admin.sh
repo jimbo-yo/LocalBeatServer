@@ -14,8 +14,25 @@ ssh-keygen -q -t ed25519 -N '' -f hostkey
 export WG_CONF=$T/wg0.conf ENDPOINT_FILE=$T/endpoint PEOPLE_DIR=$T/people USERS_FILE=$T/users NO_SYNC=1
 export PEOPLE_CMD=$D/localbeat-people PASSWORD_FILE=$T/pw CERT=$T/c.crt KEY=$T/c.key
 export WRITERS_CMD=$D/localbeat-writers KEYS_FILE=$T/authorized_keys LAN=192.168.1.0/24 LIBRARY=$T/music \
-    RRSYNC=/bin/true MUSIC_DIR=$T/music HOST_KEY_FILE=$T/hostkey.pub REQUESTS_DIR=$T/requests INVITES_DIR=$T/invites APK_FILE=$T/test.apk
+    RRSYNC=/bin/true MUSIC_DIR=$T/music HOST_KEY_FILE=$T/hostkey.pub REQUESTS_DIR=$T/requests INVITES_DIR=$T/invites APK_FILE=$T/test.apk \
+    BACKUP_CMD=$T/fake-backup BACKUP_STATUS_FILE=$T/backup-status.json
 printf 'PK-fake-apk' > "$APK_FILE"
+cat > "$BACKUP_CMD" <<'BEOF'
+#!/usr/bin/env bash
+st="$BACKUP_STATUS_FILE"
+case "$1" in
+  status)
+    if [ -f "$st" ]; then cat "$st"; else
+      echo '{"configured":true,"repo":"rclone:gdrive:LocalBeatBackup","state":"ok","paused":false,"running":false,"seeded":true,"seed_percent":100.0,"snapshot_count":4,"last_run_at":"2026-11-25T07:00:00Z","last_run_ok":true,"last_check_at":"2026-11-24T08:00:00Z","last_check_ok":true}'
+    fi ;;
+  pause)
+    echo '{"configured":true,"repo":"rclone:gdrive:LocalBeatBackup","state":"paused","paused":true,"running":false,"seeded":true,"seed_percent":100.0,"snapshot_count":4,"last_run_at":"2026-11-25T07:00:00Z","last_run_ok":true}' > "$st" ;;
+  resume)
+    echo '{"configured":true,"repo":"rclone:gdrive:LocalBeatBackup","state":"ok","paused":false,"running":false,"seeded":true,"seed_percent":100.0,"snapshot_count":4,"last_run_at":"2026-11-25T07:00:00Z","last_run_ok":true}' > "$st" ;;
+  run) exit 0 ;;
+esac
+BEOF
+chmod +x "$BACKUP_CMD"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=test \
     -keyout c.key -out c.crt 2>/dev/null
 python3 -I -c "import importlib.util as u, importlib.machinery as m; l=m.SourceFileLoader('a','$D/localbeat-admin'); mod=u.module_from_spec(u.spec_from_loader('a',l)); l.exec_module(mod); open('$T/pw','w').write(mod.hash_password('correct horse')+chr(10))"
@@ -107,6 +124,15 @@ check "web UI create invite -> 200" "$(c "${A[@]}" -d "csrf=$tok&user=sam" $U/in
 check "  web UI shows 2 QR SVGs and invite URI" "$(grep -o '<svg' body | wc -l)$(grep -c 'localbeat://join/' body)" 21
 check "APK download works without auth -> 200" "$(c $U/app/localbeat.apk)" 200
 check "  APK body matches" "$(cat body)" "PK-fake-apk"
+
+# Encrypted backup card + controls (when localbeat-backup is configured)
+check "home page shows Encrypted backup card" "$(c "${A[@]}" $U/; grep -c 'Encrypted backup' body)" "2001"
+check "  backup pause -> 200" "$(c "${A[@]}" -d "csrf=$tok" $U/backup/pause)" 200
+check "  backup paused state shown" "$(grep -c '<b>paused</b>' body)" 1
+check "  backup resume -> 200" "$(c "${A[@]}" -d "csrf=$tok" $U/backup/resume)" 200
+check "  backup ok state shown" "$(grep -c '<b>ok</b>' body)" 1
+check "  backup run -> 200" "$(c "${A[@]}" -d "csrf=$tok" $U/backup/run)" 200
+check "  backup run started notice" "$(grep -c 'Backup started' body)" 1
 
 kill $PID
 echo "--- admin log:"; cat admin.log
