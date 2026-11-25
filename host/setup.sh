@@ -75,7 +75,7 @@ ok "$(df -h --output=size,avail "$MUSIC" | tail -1 | awk '{print $1 " music volu
 vgs --noheadings --units g -o vg_free "$VG" | awk '{print "    unallocated, for growing either volume later: " $1}'
 
 step "Packages"
-want=(opus-tools flac wireguard-tools qrencode rsync rsync-rrsync dnf5-plugin-automatic lm_sensors pciutils fastfetch)
+want=(opus-tools flac wireguard-tools qrencode rsync rsync-rrsync dnf5-plugin-automatic lm_sensors pciutils fastfetch restic rclone)
 missing=()
 for p in "${want[@]}"; do rpm -q "$p" &>/dev/null || missing+=("$p"); done
 if ((${#missing[@]})); then
@@ -319,6 +319,143 @@ else
     else
         echo "    FAILED: localbeat-admin isn't running: journalctl -u localbeat-admin" >&2
     fi
+fi
+
+step "Encrypted backup (Restic + optional Rclone)"
+[[ -f $HERE/localbeat-backup ]] || { echo "localbeat-backup not found next to setup.sh" >&2; exit 1; }
+if ! cmp -s "$HERE/localbeat-backup" /usr/local/sbin/localbeat-backup; then
+    install -m755 "$HERE/localbeat-backup" /usr/local/sbin/localbeat-backup
+    restorecon /usr/local/sbin/localbeat-backup 2>/dev/null || true
+    did "localbeat-backup installed"
+else
+    ok "localbeat-backup installed"
+fi
+install -d -m755 /var/lib/localbeat
+install -d -m700 /var/cache/localbeat-restic
+
+reload_backup_units=no
+write_unit() {
+    local path=$1 content=$2
+    if [[ ! -f $path || $(cat "$path") != "$content" ]]; then
+        printf '%s\n' "$content" >"$path"
+        reload_backup_units=yes
+        did "$(basename "$path") written"
+    fi
+}
+
+read -r -d '' want_backup_svc <<EOF || true
+[Unit]
+Description=LocalBeat encrypted incremental backup
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=$MUSIC
+ConditionPathExists=/etc/localbeat/backup.conf
+
+[Service]
+Type=oneshot
+Environment=RESTIC_CACHE_DIR=/var/cache/localbeat-restic
+ExecStart=/usr/local/sbin/localbeat-backup run
+Nice=10
+IOSchedulingClass=idle
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+EOF
+write_unit /etc/systemd/system/localbeat-backup.service "$want_backup_svc"
+
+read -r -d '' want_backup_timer <<'EOF' || true
+[Unit]
+Description=LocalBeat nightly encrypted backup (2:00 AM)
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+write_unit /etc/systemd/system/localbeat-backup.timer "$want_backup_timer"
+
+read -r -d '' want_check_svc <<'EOF' || true
+[Unit]
+Description=LocalBeat weekly backup integrity check (1% data subset)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/localbeat/backup.conf
+
+[Service]
+Type=oneshot
+Environment=RESTIC_CACHE_DIR=/var/cache/localbeat-restic
+ExecStart=/usr/local/sbin/localbeat-backup check --read-data-subset 1%
+Nice=10
+IOSchedulingClass=idle
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+EOF
+write_unit /etc/systemd/system/localbeat-backup-check.service "$want_check_svc"
+
+read -r -d '' want_check_timer <<'EOF' || true
+[Unit]
+Description=LocalBeat weekly backup integrity check (Sunday 3:30 AM)
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+write_unit /etc/systemd/system/localbeat-backup-check.timer "$want_check_timer"
+
+read -r -d '' want_debounce_svc <<'EOF' || true
+[Unit]
+Description=Schedule debounced LocalBeat backup after new music is pushed
+ConditionPathExists=/etc/localbeat/backup.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/localbeat-backup schedule-soon --delay 900
+EOF
+write_unit /etc/systemd/system/localbeat-backup-debounce.service "$want_debounce_svc"
+
+read -r -d '' want_watch_path <<EOF || true
+[Unit]
+Description=Watch LocalBeat music library for new albums to back up
+ConditionPathExists=/etc/localbeat/backup.conf
+
+[Path]
+PathChanged=$MUSIC/FLAC
+PathChanged=$MUSIC/Miscellaneous
+Unit=localbeat-backup-debounce.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+write_unit /etc/systemd/system/localbeat-backup-watch.path "$want_watch_path"
+
+if [[ $reload_backup_units == yes ]]; then
+    systemctl daemon-reload
+fi
+if [[ -f /etc/localbeat/backup.conf ]]; then
+    for u in localbeat-backup.timer localbeat-backup-check.timer localbeat-backup-watch.path; do
+        if ! systemctl is-enabled --quiet "$u"; then
+            systemctl enable --now "$u"
+            did "$u on"
+        else
+            ok "$u on"
+        fi
+    done
+else
+    echo "    to do: sudo localbeat-backup init --repo rclone:gdrive:LocalBeatBackup"
 fi
 
 step "Automatic security updates"

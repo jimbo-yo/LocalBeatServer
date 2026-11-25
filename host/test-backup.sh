@@ -199,5 +199,14 @@ check "rclone.conf replaced old gdrive token" "$(grep -c 'tok1' "$RCLONE_CONF")"
 B status >/dev/null
 check "human-readable status exits 0" "$?" "0"
 
+# 11. schedule-soon (debounced post-push trigger)
+soon_msg=$(B schedule-soon --delay 900 2>&1)
+check "schedule-soon when seeded exits 0" "$?" "0"
+check "  schedule-soon logs delay" "$(printf '%s' "$soon_msg" | grep -c '900s')" "1"
+B pause 2>/dev/null
+soon_paused=$(B schedule-soon --delay 900 2>&1)
+check "schedule-soon when paused skips" "$(printf '%s' "$soon_paused" | grep -c 'paused')" "1"
+B resume 2>/dev/null
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

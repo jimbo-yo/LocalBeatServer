@@ -7,6 +7,7 @@
     localbeat-backup status [--json]
     sudo localbeat-backup pause
     sudo localbeat-backup resume
+    sudo localbeat-backup schedule-soon [--delay 900]
     sudo localbeat-backup snapshots [--json]
     sudo localbeat-backup restore SNAPSHOT --target DIR [--include PATH]
 
@@ -451,10 +452,48 @@ def enable_timers_if_present():
         return
     if not shutil.which("systemctl"):
         return
-    for unit in ("localbeat-backup.timer", "localbeat-backup-check.timer"):
+    for unit in ("localbeat-backup.timer", "localbeat-backup-check.timer", "localbeat-backup-watch.path"):
         unit_path = f"/etc/systemd/system/{unit}"
         if os.path.exists(unit_path):
             subprocess.run(["systemctl", "enable", "--now", unit], check=False)
+
+
+def cmd_schedule_soon(args):
+    """Schedule a debounced backup run after new music is pushed (only once seeded)."""
+    conf = load_conf()
+    if not conf or not conf.get("REPO"):
+        return
+    if conf_paused(conf):
+        log("backup is paused; skipping post-push schedule")
+        return
+    seed = load_seed_state()
+    if not seed.get("complete", False):
+        log("initial seeding still in progress; skipping post-push schedule")
+        return
+    delay = max(1, int(args.delay))
+    if NO_SYSTEMD:
+        log(f"would schedule debounced backup in {delay}s (NO_SYSTEMD=1)")
+        return
+    if not shutil.which("systemd-run") or not shutil.which("systemctl"):
+        log("systemd-run not available; skipping post-push schedule")
+        return
+    # Reset any existing pending debounce timer so rapid pushes coalesce.
+    subprocess.run(["systemctl", "stop", "localbeat-backup-soon.timer"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["systemctl", "reset-failed", "localbeat-backup-soon.service", "localbeat-backup-soon.timer"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    res = subprocess.run([
+        "systemd-run",
+        "--unit=localbeat-backup-soon",
+        f"--on-active={delay}s",
+        "--timer-property=AccuracySec=30s",
+        "--description=LocalBeat debounced post-push backup",
+        "systemctl", "start", "--no-block", "localbeat-backup.service",
+    ], text=True, capture_output=True)
+    if res.returncode != 0:
+        log(f"warning: failed to schedule post-push backup: {(res.stderr or res.stdout).strip()}")
+    else:
+        log(f"scheduled post-push backup in {delay}s")
 
 
 # ---- subcommands ----
@@ -835,6 +874,9 @@ def build_parser():
     sub.add_parser("pause", help="Pause scheduled backups")
     sub.add_parser("resume", help="Resume scheduled backups")
 
+    p_soon = sub.add_parser("schedule-soon", help="Schedule a debounced backup run (used after music pushes)")
+    p_soon.add_argument("--delay", type=int, default=900, help="Debounce delay in seconds (default: 900)")
+
     p_snaps = sub.add_parser("snapshots", help="List Restic snapshots")
     p_snaps.add_argument("--json", action="store_true", help="Output snapshots as JSON")
 
@@ -860,6 +902,8 @@ def main():
         cmd_pause(args, True)
     elif args.cmd == "resume":
         cmd_pause(args, False)
+    elif args.cmd == "schedule-soon":
+        cmd_schedule_soon(args)
     elif args.cmd == "snapshots":
         cmd_snapshots(args)
     elif args.cmd == "restore":
