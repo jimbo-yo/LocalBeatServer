@@ -87,8 +87,9 @@ check "tunnel admin: wrong password -> 401" "$(c "${J[@]}" -d '{"password":"nope
 check "tunnel admin: login -> 200" "$(c "${J[@]}" -d '{"password":"correct horse"}' $UA/admin/login)" 200
 STOK=$(j 'd["session_token"]')
 check "tunnel admin: create listener invite -> 201" "$(c -H "Authorization: Bearer $STOK" "${J[@]}" -d '{"user":"sarah","role":"listener"}' $UA/invites)" 201
-IID=$(j 'd["id"]'); IURI=$(j 'd["uri"]')
+IID=$(j 'd["id"]'); IURI=$(j 'd["uri"]'); ISHARE=$(j 'd["share_url"]')
 check "  invite URI starts with localbeat://join/" "$(echo "$IURI" | grep -c '^localbeat://join/')" 1
+check "  invite share_url starts with landing page" "$(echo "$ISHARE" | grep -c '^https://jimbo-yo\.github\.io/LocalBeat/join#')" 1
 check "  bootstrap peer added in 10.8.250.x" "$(grep -c "^# bootstrap: $IID$" wg0.conf)" 1
 ITOK=$(python3 -I -c "import base64,json,sys; p=sys.argv[1].split('localbeat://join/')[1]; p+='='*(-len(p)%4); print(json.loads(base64.urlsafe_b64decode(p))['t'])" "$IURI")
 check "tunnel admin: list invites shows it" "$(c -H "Authorization: Bearer $STOK" $UA/invites; j 'len(d)')" "2001"
@@ -119,9 +120,9 @@ RIID=$(j 'd["id"]')
 check "revoke invite -> 204" "$(c -X DELETE -H "Authorization: Bearer $STOK" $UA/invites/$RIID)" 204
 check "  revoked bootstrap peer gone" "$(grep -c "^# bootstrap: $RIID$" wg0.conf)" 0
 
-# Web UI invite creation renders QR + localbeat://join/ URI (plus APK download QR).
+# Web UI invite creation renders QR + share_url (plus LAN APK download QR).
 check "web UI create invite -> 200" "$(c "${A[@]}" -d "csrf=$tok&user=sam" $U/invite/create)" 200
-check "  web UI shows 2 QR SVGs and invite URI" "$(grep -o '<svg' body | wc -l)$(grep -c 'localbeat://join/' body)" 21
+check "  web UI shows 2 QR SVGs and share_url" "$(grep -o '<svg' body | wc -l)$(grep -c 'https://jimbo-yo.github.io/LocalBeat/join#' body)" 21
 check "APK download works without auth -> 200" "$(c $U/app/localbeat.apk)" 200
 check "  APK body matches" "$(cat body)" "PK-fake-apk"
 

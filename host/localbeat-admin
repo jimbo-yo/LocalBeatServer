@@ -59,6 +59,7 @@ PASSWORD_FILE = os.environ.get("PASSWORD_FILE", "/etc/localbeat/admin-password")
 CERT = os.environ.get("CERT", "/etc/localbeat/admin.crt")
 KEY = os.environ.get("KEY", "/etc/localbeat/admin.key")
 INVITES_DIR = os.environ.get("INVITES_DIR", "/etc/localbeat/invites")
+SHARE_URL_BASE = os.environ.get("SHARE_URL_BASE", "https://jimbo-yo.github.io/LocalBeat/join#")
 APK_FILE = os.environ.get("APK_FILE", "/etc/localbeat/LocalBeat-Connected.apk")
 BACKUP_CMD = os.environ.get("BACKUP_CMD", "/usr/local/sbin/localbeat-backup")
 BACKUP_STATUS_FILE = os.environ.get("BACKUP_STATUS_FILE", "/var/lib/localbeat/backup-status.json")
@@ -256,6 +257,12 @@ def all_invites(include_claimed=False):
     return out
 
 
+def invite_share_url(uri):
+    prefix = "localbeat://join/"
+    payload = uri[len(prefix):] if uri.lower().startswith(prefix) else uri
+    return f"{SHARE_URL_BASE}{payload}"
+
+
 def invite_summary(inv):
     return {
         "id": inv["id"],
@@ -264,6 +271,7 @@ def invite_summary(inv):
         "created_at": iso_utc(inv["created"]),
         "expires_at": iso_utc(inv["expires"]),
         "uri": inv["uri"],
+        "share_url": invite_share_url(inv["uri"]),
     }
 
 
@@ -598,22 +606,22 @@ def app_download_card():
 
 def invite_qr_page(inv):
     who = html.escape(inv.get("user") or "new user")
-    uri = inv["uri"]
+    share = invite_share_url(inv["uri"])
     blocks = []
     if apk_info():
         url = apk_url()
         blocks.append(
-            f'<div class="card qr"><p><span class="step">1</span><b>Install LocalBeat (if needed)</b></p>'
+            f'<div class="card qr"><p><span class="step">1</span><b>Install LocalBeat (home Wi-Fi)</b></p>'
             f'{qr_svg(url)}'
-            f'<p class="muted">Scan with the phone\'s camera on home Wi-Fi (or <a href="/app/localbeat.apk">download APK directly</a>).</p></div>'
+            f'<p class="muted">Optional fast LAN download on home Wi-Fi (or <a href="/app/localbeat.apk">download APK directly</a>).</p></div>'
         )
-        step2 = '<p><span class="step">2</span><b>Connect to server</b></p>'
+        step2 = '<p><span class="step">2</span><b>Download &amp; connect</b></p>'
     else:
         step2 = ""
     blocks.append(
-        f'<div class="card qr">{step2}{qr_svg(uri)}'
-        f'<p class="muted">Scan with the phone\'s camera (or copy and paste into LocalBeat / LocalBeat Studio):</p>'
-        f'<p><code>{html.escape(uri)}</code></p></div>'
+        f'<div class="card qr">{step2}{qr_svg(share)}'
+        f'<p class="muted">Scan with a phone camera (or copy and text/email this link — includes app download + one-tap connect):</p>'
+        f'<p><code>{html.escape(share)}</code></p></div>'
     )
     return page(
         "Device invite - LocalBeat server",
