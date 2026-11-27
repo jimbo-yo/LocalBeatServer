@@ -4,6 +4,7 @@
 //! everything else is here so the tests can drive it.
 
 pub mod config;
+pub mod fmp4;
 pub mod library;
 pub mod opus;
 pub mod playlists;
