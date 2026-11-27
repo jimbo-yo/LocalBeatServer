@@ -10,6 +10,9 @@
 #     "Remove from library"). Nothing is deleted: they move to
 #       LIBRARY/Removed/<date-time>/<library folder>/<path>
 #     To undo, move them back (then a scan, or wait for the 10-minute one).
+#   - "localbeat-retag": updates GENRE / MOOD / LOCALBEAT_AI_ENRICHED tags in
+#     place via `localbeat-server retag LIBRARY` (JSON lines on stdin, same
+#     relative path validation, preserving file mtime).
 #
 # localbeat-remove reads paths on stdin, one per line, each relative to a
 # library folder (FLAC or Miscellaneous), as the music server's song "path"
@@ -20,12 +23,13 @@
 # FOLDER/PATH", "missing PATH" or "refused PATH".
 #
 # In authorized_keys: command="/usr/local/bin/localbeat-writer-session /srv/music"
-# For tests: RRSYNC (default /usr/bin/rrsync), SSH_ORIGINAL_COMMAND.
+# For tests: RRSYNC (default /usr/bin/rrsync), SERVER_BIN (default /usr/local/bin/localbeat-server), SSH_ORIGINAL_COMMAND.
 set -euo pipefail
 shopt -s dotglob nullglob
 
 LIBRARY=${1:?usage: localbeat-writer-session LIBRARY}
 RRSYNC=${RRSYNC:-/usr/bin/rrsync}
+SERVER_BIN=${SERVER_BIN:-/usr/local/bin/localbeat-server}
 FOLDERS=(FLAC Miscellaneous)
 AUDIO='flac|mp3|m4a|m4p|ogg|oga|opus|wav|aif|aiff'
 
@@ -87,5 +91,6 @@ remove() {
 
 case ${SSH_ORIGINAL_COMMAND:-} in
     localbeat-remove) remove ;;
+    localbeat-retag) exec "$SERVER_BIN" retag "$LIBRARY" ;;
     *) exec "$RRSYNC" -munge -no-del "$LIBRARY" ;;
 esac

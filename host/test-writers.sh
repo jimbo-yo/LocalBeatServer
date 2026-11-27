@@ -107,5 +107,13 @@ covers=("$M"/Removed/*/FLAC/Artist/Album/cover.jpg)
 [[ ! -e "$M/Miscellaneous/Artist" && -d "$M/Miscellaneous" ]] \
     && pass "empty artist folder removed, library folder kept" || fail "misc: $(find "$M/Miscellaneous")"
 
+# localbeat-retag: hands off to SERVER_BIN retag LIBRARY, never takes args in the command.
+printf '#!/bin/sh\necho "retag $* [$(cat)]"\n' >"$T/server"
+chmod +x "$T/server"
+out=$(printf '{"path":"Artist/Other/01. Artist - Else.flac","genres":["Rock"]}\n' | SERVER_BIN=$T/server session localbeat-retag)
+[[ $out == "retag retag $M ["*'"genres":["Rock"]'* ]] && pass "localbeat-retag hands stdin to server retag" || fail "retag: $out"
+out=$(SERVER_BIN=$T/server session "localbeat-retag --extra" </dev/null)
+[[ $out == rrsync* ]] && pass "localbeat-retag refuses command-line args" || fail "retag args: $out"
+
 echo
 ((fails == 0)) && echo "all passed" || { echo "$fails failed"; exit 1; }

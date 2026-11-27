@@ -183,7 +183,8 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
         // the next periodic rescan. Any login may ask; a scan only reads.
         "startScan" => {
             let state = state.clone();
-            tokio::spawn(async move { crate::rescan(&state).await });
+            let full = matches!(p.get("full").map(String::as_str), Some("true" | "1"));
+            tokio::spawn(async move { crate::rescan_with(&state, full).await });
             ok(json!({ "scanStatus": scan_status(true, cat.songs.len(), None) }))
         }
         "getScanStatus" => ok(json!({
@@ -193,6 +194,7 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
         "getOpenSubsonicExtensions" => ok(json!({ "openSubsonicExtensions": [
             { "name": "formPost", "versions": [1] },
             { "name": PLAYLIST_SHARING, "versions": [1] },
+            { "name": AI_TAGS, "versions": [1] },
             { "name": crate::status::EXTENSION, "versions": [1] },
         ] })),
         // The server computer, its disks and the library's size (LocalBeat
@@ -381,8 +383,10 @@ pub fn album_json(a: &Album) -> Value {
         "year": a.original_date.map_or(a.year, |d| d.0),
         "genre": a.genres.first().cloned().unwrap_or_default(),
         "genres": a.genres.iter().map(|g| json!({ "name": g })).collect::<Vec<_>>(),
+        "moods": a.moods,
         "musicBrainzId": a.musicbrainz_id,
     });
+    if let Some(ref v_ai) = a.ai_enriched { v["aiEnriched"] = json!(v_ai); }
     if a.cover.is_some() { v["coverArt"] = json!(a.id); }
     if a.original_date.is_some() { v["originalReleaseDate"] = date_json(a.original_date); }
     v
@@ -404,6 +408,7 @@ pub fn song_json(s: &Song, album: &Album) -> Value {
         "year": s.year,
         "genre": s.genres.first().cloned().unwrap_or_default(),
         "genres": s.genres.iter().map(|g| json!({ "name": g })).collect::<Vec<_>>(),
+        "moods": s.moods,
         "size": s.size,
         "suffix": s.suffix,
         "contentType": mime(&s.suffix),
@@ -419,6 +424,7 @@ pub fn song_json(s: &Song, album: &Album) -> Value {
         v["transcodedSuffix"] = json!("opus");
         v["transcodedContentType"] = json!("audio/ogg");
     }
+    if let Some(ref v_ai) = s.ai_enriched { v["aiEnriched"] = json!(v_ai); }
     if album.cover.is_some() { v["coverArt"] = json!(album.id); }
     v
 }
@@ -428,6 +434,8 @@ pub fn song_json(s: &Song, album: &Album) -> Value {
 /// Our OpenSubsonic extension: playlists shared with named users
 /// (`sharedWith` on create/update and in replies; `getUsers` for any login).
 pub const PLAYLIST_SHARING: &str = "localbeatPlaylistSharing";
+/// Our OpenSubsonic extension: `aiEnriched` marker on songs and albums.
+pub const AI_TAGS: &str = "localbeatAiTags";
 
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)

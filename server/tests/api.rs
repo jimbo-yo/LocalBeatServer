@@ -252,3 +252,88 @@ async fn server_status() {
     assert_eq!(st["scanning"], false);
     assert!(st["version"].is_string() && st["uptimeSecs"].is_u64());
 }
+
+/// In-place AI retagging: updates GENRE, MOOD and LOCALBEAT_AI_ENRICHED on
+/// FLAC/MP3/M4A while preserving `mtime`, detected by `startScan`, served as
+/// `genres`, `moods` and `aiEnriched` over OpenSubsonic.
+#[tokio::test]
+async fn retag_preserves_mtime_and_serves_moods_and_ai_enriched() {
+    let root = common::scratch("api-retag-root");
+    for sub in ["FLAC", "Miscellaneous"] {
+        let copied = std::process::Command::new("cp").arg("-a").arg(common::fixtures().join(sub)).arg(&root).status().unwrap();
+        assert!(copied.success());
+    }
+    let s = common::server_over(&root, "api-retag");
+
+    let ext = s.call("getOpenSubsonicExtensions").await.json();
+    assert!(ext["openSubsonicExtensions"].as_array().unwrap().iter().any(|e| e["name"] == "localbeatAiTags"));
+
+    let id = s.album_id("Born to Run");
+    let before = s.call(&format!("getAlbum?id={id}")).await.json()["album"].clone();
+    assert_eq!(before["moods"], serde_json::json!([]));
+    assert!(before.get("aiEnriched").is_none());
+
+    let tracks: Vec<String> = before["song"].as_array().unwrap().iter().map(|t| t["path"].as_str().unwrap().to_string()).collect();
+    let orig_mtimes: Vec<_> = tracks.iter().map(|rel| std::fs::metadata(root.join("FLAC").join(rel)).unwrap().modified().unwrap()).collect();
+
+    // Also test MP3 + M4A from Miscellaneous.
+    let mp3_rel = s.call(&format!("getSong?id={}", s.song_id("Some MP3"))).await.json()["song"]["path"].as_str().unwrap().to_string();
+    let m4a_rel = s.call(&format!("getSong?id={}", s.song_id("Waterloo Sunset"))).await.json()["song"]["path"].as_str().unwrap().to_string();
+
+    let payload = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({"paths": tracks, "genres": ["Rock", "Heartland Rock"], "moods": ["Driving", "Epic"], "ai_enriched": "v1"}),
+        serde_json::json!({"path": mp3_rel, "genres": ["Pop", "Synth-Pop"], "moods": ["Upbeat"], "ai_enriched": "v1"}),
+        serde_json::json!({"path": m4a_rel, "genres": ["Rock", "Classic Rock"], "moods": ["Nostalgic", "Chill"], "ai_enriched": "v1"}),
+    );
+    let mut out = Vec::new();
+    localbeat_server::retag::process_stream(&root, payload.as_bytes(), &mut out).unwrap();
+    let out_str = String::from_utf8(out).unwrap();
+    assert!(out_str.contains("updated FLAC/Bruce Springsteen/Born to Run/01."), "{out_str}");
+    assert!(out_str.contains("updated Miscellaneous/"), "{out_str}");
+
+    // mtime (and therefore "Recently added") is preserved.
+    for (rel, orig) in tracks.iter().zip(&orig_mtimes) {
+        let now = std::fs::metadata(root.join("FLAC").join(rel)).unwrap().modified().unwrap();
+        assert_eq!(now, *orig, "mtime preserved for {rel}");
+    }
+
+    // Rescan picks up the new tags.
+    localbeat_server::rescan_with(&s.state, false).await;
+    let after = s.call(&format!("getAlbum?id={id}")).await.json()["album"].clone();
+    assert_eq!(after["created"], before["created"], "album created timestamp unchanged");
+    assert_eq!(after["genres"], serde_json::json!([{ "name": "Rock" }, { "name": "Heartland Rock" }]));
+    assert_eq!(after["moods"], serde_json::json!(["Driving", "Epic"]));
+    assert_eq!(after["aiEnriched"], "v1");
+
+    let mp3_song = s.call(&format!("getSong?id={}", s.song_id("Some MP3"))).await.json()["song"].clone();
+    assert_eq!(mp3_song["genres"], serde_json::json!([{ "name": "Pop" }, { "name": "Synth-Pop" }]));
+    assert_eq!(mp3_song["moods"], serde_json::json!(["Upbeat"]));
+    assert_eq!(mp3_song["aiEnriched"], "v1");
+
+    let m4a_song = s.call(&format!("getSong?id={}", s.song_id("Waterloo Sunset"))).await.json()["song"].clone();
+    assert_eq!(m4a_song["genres"], serde_json::json!([{ "name": "Rock" }, { "name": "Classic Rock" }]));
+    assert_eq!(m4a_song["moods"], serde_json::json!(["Nostalgic", "Chill"]));
+    assert_eq!(m4a_song["aiEnriched"], "v1");
+
+    // Embedding a cover image via retag preserves mtime, writes cover.png, and serves it via getCoverArt.
+    // Minimal 1x1 PNG (base64).
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let cover_payload = format!(
+        "{}\n{}\n",
+        serde_json::json!({"path": mp3_rel, "cover_b64": png_b64, "cover_mime": "image/png"}),
+        serde_json::json!({"path": m4a_rel, "cover_b64": png_b64, "cover_mime": "image/png"}),
+    );
+    let mut out2 = Vec::new();
+    localbeat_server::retag::process_stream(&root, cover_payload.as_bytes(), &mut out2).unwrap();
+    let out2_str = String::from_utf8(out2).unwrap();
+    assert!(out2_str.contains("updated Miscellaneous/"), "{out2_str}");
+    let mp3_dir = root.join("Miscellaneous").join(&mp3_rel).parent().unwrap().to_path_buf();
+    assert!(mp3_dir.join("cover.png").is_file(), "cover.png written alongside MP3");
+    localbeat_server::rescan_with(&s.state, false).await;
+    let mp3_after = s.call(&format!("getSong?id={}", s.song_id("Some MP3"))).await.json()["song"].clone();
+    let cover_id = mp3_after["coverArt"].as_str().expect("MP3 now has coverArt");
+    let got_cover = s.call(&format!("getCoverArt?id={cover_id}")).await;
+    assert_eq!(got_cover.status, 200);
+    assert!(got_cover.body.starts_with(&[0x89, b'P', b'N', b'G']));
+}

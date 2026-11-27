@@ -1,14 +1,23 @@
-//! Usage: localbeat-server [config.toml]   (default: ./localbeat-server.toml)
+//! Usage:
+//!   localbeat-server [config.toml]   (default: ./localbeat-server.toml)
+//!   localbeat-server retag <LIBRARY> (reads JSONL tag updates on stdin)
 
 use anyhow::Result;
 use localbeat_server::{AppState, config, rescan, router};
 
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("retag") {
+        return localbeat_server::retag::cli(&args[1..]);
+    }
+    serve(args.first().cloned().unwrap_or_else(|| "localbeat-server.toml".into()))
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn serve(path: String) -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,lofty=error".into()),
     ).init();
-    let path = std::env::args().nth(1).unwrap_or_else(|| "localbeat-server.toml".into());
     let state = AppState::new(config::Config::load(path.as_ref())?)?;
 
     // Scan, then keep rescanning; convert whatever is new each time.
