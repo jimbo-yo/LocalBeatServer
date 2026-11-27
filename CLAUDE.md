@@ -190,7 +190,7 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   conversion at low priority via the unit's Nice=10; per-person logins;
   the admin page.)
 
-## Fragmented MP4 for LocalBeat TV (built 2026-11-27, not yet on the Mac)
+## Fragmented MP4 for LocalBeat TV (built 2026-11-27; on the Mac since 2026-11-27)
 
 - **`stream?id=…&format=fmp4`**, declared as the extension
   **`localbeatFmp4`** (v1). For LocalBeat TV (Vega OS, LocalBeatTV repo): its
