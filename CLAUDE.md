@@ -149,7 +149,8 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
 ./target/release/localbeat-server localbeat-server.toml
 ```
 
-- Fedora's Rust (1.99, no rustup). Needs `opusenc` and `metaflac` on PATH
+- Fedora's Rust (1.99, no rustup; on the Ubuntu Surface: rustup, `~/.cargo/bin`).
+  Needs `opusenc`, `metaflac` and `ffmpeg` (for `format=fmp4`) on PATH
 - Tests: `cargo test` (~10 s). `tests/make-fixtures.sh` generates a small fake
   library (sine waves: Picard and lowercase keys, ReplayGain/R128 tags,
   multi-disc, curly quotes, non-ASCII, AAC/MP3, an AAC duplicate of a FLAC
@@ -171,7 +172,8 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   converting), `subsonic.rs` (auth, JSON responses like Navidrome's: ping,
   getLicense, getOpenSubsonicExtensions, getMusicFolders, getAlbumList2,
   getAlbum, getSong, search3 (empty query = everything), getCoverArt,
-  stream, download; playlists: see "Users, devices and playlists")
+  stream, download; playlists: see "Users, devices and playlists"),
+  `fmp4.rs` (`stream?format=fmp4`, below)
 - Only FLAC is converted; Opus/AAC/MP3 are served as they are (no
   "min(160 kbps, source)" re-encoding yet). Responses are JSON only (`f=json`;
   LocalBeat's choice); no XML yet
@@ -187,6 +189,31 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   seekable"), Windows service, LAN discovery. (Done 2026-11-13: background
   conversion at low priority via the unit's Nice=10; per-person logins;
   the admin page.)
+
+## Fragmented MP4 for LocalBeat TV (built 2026-11-26, not yet on the Mac)
+
+- **`stream?id=…&format=fmp4`**, declared as the extension
+  **`localbeatFmp4`** (v1). For LocalBeat TV (Vega OS, LocalBeatTV repo): its
+  player refuses `http://` URLs and raw FLAC/MP3 bytes through MediaSource,
+  but plays fragmented MP4. `src/fmp4.rs` runs `ffmpeg -i FILE -map 0:a:0
+  -map_metadata -1 -c:a copy -frag_duration 1000000 -f mp4 -movflags
+  frag_keyframe+delay_moov+default_base_moof pipe:1` and streams its output
+  (`audio/mp4`, chunked, `Accept-Ranges: none`, no Range; HEAD doesn't run
+  ffmpeg; ffmpeg is killed if the player hangs up).
+- **Never re-encoded**: the packets are the source's bit for bit. FLAC
+  stays FLAC (`codecs="flac"`), AAC/ALAC as they are, MP3 as MP3
+  (`mp4a.40.34`). Only `.flac`, `.m4a`, `.mp3`; others get an error;
+  `.m4p` is never in the library. `format=raw` and `download` unchanged.
+- Found while building: without `-frag_duration` ffmpeg puts a whole
+  audio-only song in one fragment (nothing playable until the end).
+  `delay_moov` instead of `empty_moov` keeps the edit list, so AAC's encoder
+  priming is trimmed (decoded AAC = the source's); MP3's LAME gapless header
+  can't be carried, so ~25 ms of priming and the end padding play as silence.
+  Not yet tried on the Vega device: the spike used `empty_moov`.
+- Tests: `tests/fmp4.rs` (own small library made with ffmpeg: packet
+  hashes equal, decoded audio equal for FLAC/AAC, contained for MP3; boxes
+  ftyp, moov, then moof + mdat; extension, raw, HEAD). setup.sh installs
+  `ffmpeg-free` unless an ffmpeg is already there.
 
 ## Server status (built 2026-11-19; on the Mac since 2026-11-19)
 

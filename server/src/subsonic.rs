@@ -194,6 +194,7 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
             { "name": "formPost", "versions": [1] },
             { "name": PLAYLIST_SHARING, "versions": [1] },
             { "name": crate::status::EXTENSION, "versions": [1] },
+            { "name": crate::fmp4::EXTENSION, "versions": [1] },
         ] })),
         // The server computer, its disks and the library's size (LocalBeat
         // Studio's "Server status" window). Any login: system facts only.
@@ -271,7 +272,27 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
             let Some(song) = p.get("id").and_then(|id| cat.songs.get(id)).cloned() else {
                 return error(code::NOT_FOUND, "Song not found");
             };
-            let raw = method == "download" || matches!(p.get("format").map(String::as_str), Some("raw"));
+            let format = p.get("format").map(String::as_str);
+            // The same audio repacked into fragmented MP4 (LocalBeat TV).
+            if method == "stream" && format == Some(crate::fmp4::FORMAT) {
+                if !crate::fmp4::can_repack(&song) {
+                    return error(code::GENERIC, &format!("format=fmp4 is not available for .{} files", song.suffix));
+                }
+                if req.method() == axum::http::Method::HEAD {
+                    let mut r = Response::new(Body::empty());
+                    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/mp4"));
+                    r.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
+                    return r;
+                }
+                return match crate::fmp4::stream(&song) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!("fmp4: can't run ffmpeg: {e}");
+                        error(code::GENERIC, "format=fmp4: ffmpeg is not available on the server")
+                    }
+                };
+            }
+            let raw = method == "download" || format == Some("raw");
             if raw || !opus::needs_conversion(&song) {
                 return serve_file(&song.path, mime(&song.suffix), req).await;
             }
