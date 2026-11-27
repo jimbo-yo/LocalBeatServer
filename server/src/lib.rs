@@ -8,6 +8,7 @@ pub mod fmp4;
 pub mod library;
 pub mod opus;
 pub mod playlists;
+pub mod retag;
 pub mod status;
 pub mod subsonic;
 
@@ -34,6 +35,8 @@ pub struct AppState {
     /// Someone asked for a scan while one was running: run another after it,
     /// so files that arrived mid-scan (a pushed album) aren't missed.
     scan_again: AtomicBool,
+    /// Force re-reading every file's tags on the next scan (`startScan?full=true`).
+    scan_full: AtomicBool,
     /// When the last scan finished.
     last_scan: RwLock<Option<std::time::SystemTime>>,
     /// When the server started (getServerStatus).
@@ -57,6 +60,7 @@ impl AppState {
             converting: AtomicBool::new(false),
             scanning: AtomicBool::new(false),
             scan_again: AtomicBool::new(false),
+            scan_full: AtomicBool::new(false),
             last_scan: RwLock::new(None),
             started: std::time::Instant::now(),
             config,
@@ -143,10 +147,17 @@ async fn log_request(req: axum::extract::Request, next: axum::middleware::Next) 
     response
 }
 
-/// Scans the libraries (reusing unchanged songs) and, if anything changed,
-/// drops stale Opus copies and converts what's new in the background.
-/// One scan at a time: asked for while one runs, another follows it.
+/// Scans the libraries (reusing unchanged songs unless [full] is true) and,
+/// if anything changed, drops stale Opus copies and converts what's new in the
+/// background. One scan at a time: asked for while one runs, another follows it.
 pub async fn rescan(state: &Arc<AppState>) {
+    rescan_with(state, false).await;
+}
+
+pub async fn rescan_with(state: &Arc<AppState>, full: bool) {
+    if full {
+        state.scan_full.store(true, Ordering::SeqCst);
+    }
     loop {
         if state.scanning.swap(true, Ordering::SeqCst) {
             // The running scan will go round again.
@@ -155,7 +166,8 @@ pub async fn rescan(state: &Arc<AppState>) {
         }
         loop {
             state.scan_again.store(false, Ordering::SeqCst);
-            scan_once(state).await;
+            let do_full = state.scan_full.swap(false, Ordering::SeqCst);
+            scan_once(state, do_full).await;
             *state.last_scan.write().unwrap() = Some(std::time::SystemTime::now());
             if !state.scan_again.load(Ordering::SeqCst) {
                 break;
@@ -169,15 +181,19 @@ pub async fn rescan(state: &Arc<AppState>) {
     }
 }
 
-async fn scan_once(state: &Arc<AppState>) {
+async fn scan_once(state: &Arc<AppState>, full: bool) {
     let started = std::time::Instant::now();
     let previous = state.catalogue.read().unwrap().clone();
     let libraries = state.config.libraries.clone();
-    let Ok(cat) = tokio::task::spawn_blocking(move || library::scan(&libraries, Some(&previous))).await else { return };
-    let changed = {
+    let Ok(cat) = tokio::task::spawn_blocking(move || library::scan(&libraries, if full { None } else { Some(&previous) })).await else { return };
+    let changed = full || {
         let old = state.catalogue.read().unwrap();
         old.songs.len() != cat.songs.len()
-            || cat.songs.values().any(|s| old.songs.get(&s.id).is_none_or(|o| o.modified != s.modified || o.size != s.size))
+            || cat.songs.values().any(|s| {
+                old.songs
+                    .get(&s.id)
+                    .is_none_or(|o| o.modified != s.modified || o.size != s.size || o.ctime != s.ctime || o.ctime_nsec != s.ctime_nsec)
+            })
     };
     let cat = Arc::new(cat);
     *state.catalogue.write().unwrap() = cat.clone();

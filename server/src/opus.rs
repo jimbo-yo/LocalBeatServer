@@ -62,9 +62,13 @@ impl Converter {
         Ok(Converter { dir, tmp, jobs: Mutex::new(HashMap::new()), background: Arc::new(Semaphore::new(workers)) })
     }
 
-    /// Where a song's Opus copy lives; the name changes when the FLAC does (a re-rip).
+    /// Where a song's Opus copy lives; the name changes when the FLAC (or its tags) does.
     pub fn path_for(&self, song: &Song) -> PathBuf {
-        self.dir.join(format!("{}-{}-{}.opus", song.id, song.modified, song.size))
+        if song.ctime > 0 {
+            self.dir.join(format!("{}-{}-{}-{}.opus", song.id, song.modified, song.size, song.ctime))
+        } else {
+            self.dir.join(format!("{}-{}-{}.opus", song.id, song.modified, song.size))
+        }
     }
 
     /// The song as Opus: ready, or converting right now (started if need be).

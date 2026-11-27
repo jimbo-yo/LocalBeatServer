@@ -25,6 +25,9 @@ pub struct Song {
     pub size: u64,
     /// Seconds since 1970.
     pub modified: u64,
+    /// Inode change time (Unix): detects in-place tag edits that preserve `modified`.
+    pub ctime: i64,
+    pub ctime_nsec: i64,
     pub duration_secs: u64,
     pub bitrate_kbps: u32,
     pub title: String,
@@ -38,6 +41,9 @@ pub struct Song {
     /// ORIGINALDATE / ORIGINALYEAR: the album's first release.
     pub original_date: Option<(u32, u32, u32)>,
     pub genres: Vec<String>,
+    pub moods: Vec<String>,
+    /// `LOCALBEAT_AI_ENRICHED` marker (e.g. `"v1"`), if AI-enriched.
+    pub ai_enriched: Option<String>,
     pub musicbrainz_album_id: String,
     /// MUSICBRAINZ_TRACKID in Vorbis comments (Picard, whipper, cyanrip): the recording.
     pub musicbrainz_recording_id: String,
@@ -60,6 +66,9 @@ pub struct Album {
     pub original_date: Option<(u32, u32, u32)>,
     pub musicbrainz_id: String,
     pub genres: Vec<String>,
+    pub moods: Vec<String>,
+    /// Set when every song on the album carries a `LOCALBEAT_AI_ENRICHED` marker.
+    pub ai_enriched: Option<String>,
     /// Sorted by disc, then track.
     pub songs: Vec<String>,
     pub duration_secs: u64,
@@ -111,8 +120,19 @@ pub fn short_hash(s: &str) -> String {
     hex::encode(&Md5::digest(s.as_bytes())[..8])
 }
 
-/// Scans the libraries. Songs unchanged since [previous] (same path, size and
-/// modified time) are reused, so a rescan only reads new or changed files.
+#[cfg(unix)]
+fn file_ctime(meta: &std::fs::Metadata) -> (i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.ctime(), meta.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn file_ctime(_meta: &std::fs::Metadata) -> (i64, i64) {
+    (0, 0)
+}
+
+/// Scans the libraries. Songs unchanged since [previous] (same path, size,
+/// modified time and ctime) are reused, so a rescan only reads new or changed files.
 pub fn scan(libraries: &[PathBuf], previous: Option<&Catalogue>) -> Catalogue {
     let known: HashMap<&Path, &Song> = previous
         .map(|c| c.songs.values().map(|s| (s.path.as_path(), s)).collect())
@@ -138,14 +158,15 @@ pub fn scan(libraries: &[PathBuf], previous: Option<&Catalogue>) -> Catalogue {
             }
             let Ok(meta) = entry.metadata() else { continue };
             let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+            let (ctime, ctime_nsec) = file_ctime(&meta);
             if let Some(old) = known.get(path) {
-                if old.size == meta.len() && old.modified == modified {
+                if old.size == meta.len() && old.modified == modified && old.ctime == ctime && old.ctime_nsec == ctime_nsec {
                     songs.push((*old).clone());
                     continue;
                 }
             }
             let rel = path.strip_prefix(lib).unwrap_or(path).to_string_lossy().into_owned();
-            match read_song(path, &rel, &suffix, meta.len(), modified) {
+            match read_song(path, &rel, &suffix, meta.len(), modified, ctime, ctime_nsec) {
                 Ok(s) => songs.push(s),
                 Err(e) => tracing::warn!("can't read {}: {e}", path.display()),
             }
@@ -154,7 +175,7 @@ pub fn scan(libraries: &[PathBuf], previous: Option<&Catalogue>) -> Catalogue {
     build(songs, &covers)
 }
 
-fn read_song(path: &Path, rel: &str, suffix: &str, size: u64, modified: u64) -> anyhow::Result<Song> {
+fn read_song(path: &Path, rel: &str, suffix: &str, size: u64, modified: u64, ctime: i64, ctime_nsec: i64) -> anyhow::Result<Song> {
     // A damaged tag (an ID3 year "19__" in one old MP3) makes the normal read
     // refuse the whole file; read it again skipping what can't be read, rather
     // than leave the song out. Nothing is guessed: broken items are dropped.
@@ -185,6 +206,8 @@ fn read_song(path: &Path, rel: &str, suffix: &str, size: u64, modified: u64) -> 
         .flat_map(|g| g.split([';', '\0']).map(|x| x.trim().to_string()).collect::<Vec<_>>())
         .filter(|g| !g.is_empty())
         .collect();
+    let moods = tag.map(crate::retag::read_moods).unwrap_or_default();
+    let ai_enriched = crate::retag::read_ai_enriched_path(path, file.file_type());
     let pictures = tag.map(|t| t.pictures()).unwrap_or_default();
     Ok(Song {
         id: format!("s{}", short_hash(rel)),
@@ -193,6 +216,8 @@ fn read_song(path: &Path, rel: &str, suffix: &str, size: u64, modified: u64) -> 
         suffix: suffix.to_string(),
         size,
         modified,
+        ctime,
+        ctime_nsec,
         duration_secs: props.duration().as_secs(),
         bitrate_kbps: props.audio_bitrate().unwrap_or(0),
         title,
@@ -204,6 +229,8 @@ fn read_song(path: &Path, rel: &str, suffix: &str, size: u64, modified: u64) -> 
         year: parse_date(&get(ItemKey::RecordingDate)).map_or(0, |d| d.0),
         original_date: parse_date(&get(ItemKey::OriginalReleaseDate)),
         genres,
+        moods,
+        ai_enriched,
         musicbrainz_album_id: get(ItemKey::MusicBrainzReleaseId).to_lowercase(),
         musicbrainz_recording_id: get(ItemKey::MusicBrainzRecordingId),
         has_picture: !pictures.is_empty(),
@@ -307,6 +334,17 @@ fn build(mut songs: Vec<Song>, covers: &HashMap<PathBuf, PathBuf>) -> Catalogue 
                 genres.push(g.clone());
             }
         }
+        let mut moods: Vec<String> = Vec::new();
+        for m in group.iter().flat_map(|s| s.moods.iter()) {
+            if !moods.iter().any(|x| fold(x) == fold(m)) {
+                moods.push(m.clone());
+            }
+        }
+        let ai_enriched = if group.iter().all(|s| s.ai_enriched.is_some()) {
+            group.iter().filter_map(|s| s.ai_enriched.as_deref()).min().map(str::to_string)
+        } else {
+            None
+        };
         let album = Album {
             id: id.clone(),
             name: if group[0].album.is_empty() { group[0].title.clone() } else { most_common(group.iter().map(|s| s.album.as_str())) },
@@ -315,6 +353,8 @@ fn build(mut songs: Vec<Song>, covers: &HashMap<PathBuf, PathBuf>) -> Catalogue 
             original_date: group.iter().filter_map(|s| s.original_date).min(),
             musicbrainz_id: group[0].musicbrainz_album_id.clone(),
             genres,
+            moods,
+            ai_enriched,
             songs: group.iter().map(|s| s.id.clone()).collect(),
             duration_secs: group.iter().map(|s| s.duration_secs).sum(),
             created: group.iter().map(|s| s.modified).max().unwrap_or(0),
