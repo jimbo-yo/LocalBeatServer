@@ -127,15 +127,28 @@ async fn flac_aac_and_mp3_repacked_without_reencoding() {
     let out = repacked(&s, "An AAC", &m4a, "aac", "aac").await;
     assert_eq!(decoded(&out), decoded(&m4a), "AAC: same samples");
 
-    // MP3 goes in as MP3 (mp4a.40.34). MP4 can't carry LAME's gapless header,
-    // so the priming and end padding play as silence: the source's samples,
-    // unchanged, inside a little more.
+    // MP3 goes in as MP3 (mp4a.40.34), and the LAME header's encoder delay
+    // and padding become an edit list (gapless). ffmpeg doesn't apply edit
+    // lists to MP3 in MP4, so it decodes every frame: the source's samples
+    // must sit exactly where the edit list says.
     let mp3 = root.join("Miscellaneous/An MP3.mp3");
     let out = repacked(&s, "An MP3", &mp3, "mp3", "mp3").await;
     let (want, got) = (decoded(&mp3), decoded(&out));
-    let extra = got.len() - want.len();
-    assert!(extra < 4 * 4096, "at most a few thousand samples more: {extra} bytes");
-    assert!((0..=extra).step_by(4).any(|at| got[at..at + want.len()] == want[..]), "MP3: the source's samples, unchanged");
+    let (skip, play) = edit_list(&std::fs::read(&out).unwrap()).expect("MP3: an edit list");
+    let frame = 4; // 16-bit stereo
+    assert_eq!(play as usize * frame, want.len(), "MP3: plays the source's length");
+    let at = skip as usize * frame;
+    assert!(got[at..at + want.len()] == want[..], "MP3: the source's samples, unchanged, at the edit list's start");
+}
+
+/// The (skip, play) of the first edit list entry (version 1, as written here).
+fn edit_list(mp4: &[u8]) -> Option<(u64, u64)> {
+    let at = mp4.windows(4).position(|w| w == b"elst")? + 4;
+    let b = &mp4[at..];
+    assert_eq!(b[0], 1, "elst version 1");
+    let play = u64::from_be_bytes(b[8..16].try_into().unwrap());
+    let skip = u64::from_be_bytes(b[16..24].try_into().unwrap());
+    Some((skip, play))
 }
 
 #[tokio::test]

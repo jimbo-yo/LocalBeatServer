@@ -286,11 +286,11 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
                     r.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
                     return r;
                 }
-                return match crate::fmp4::stream(&song) {
+                return match crate::fmp4::stream(&song).await {
                     Ok(r) => r,
                     Err(e) => {
-                        tracing::warn!("fmp4: can't run ffmpeg: {e}");
-                        error(code::GENERIC, "format=fmp4: ffmpeg is not available on the server")
+                        tracing::warn!("fmp4 of song {}: {e}", song.id);
+                        error(code::GENERIC, &format!("format=fmp4: can't repack this song ({e})"))
                     }
                 };
             }

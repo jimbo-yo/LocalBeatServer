@@ -84,14 +84,6 @@ if ((${#missing[@]})); then
 else
     ok "all installed"
 fi
-# ffmpeg for stream?format=fmp4 (LocalBeat TV; repacks, never re-encodes).
-# Fedora's is ffmpeg-free; RPM Fusion's ffmpeg does as well, so keep either.
-if command -v ffmpeg &>/dev/null; then
-    ok "ffmpeg installed"
-else
-    dnf -y install ffmpeg-free
-    did "installed ffmpeg-free"
-fi
 
 step "SSH: keys only"
 keys=$(getent passwd "$OWNER" | cut -d: -f6)/.ssh/authorized_keys

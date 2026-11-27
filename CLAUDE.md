@@ -150,7 +150,7 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
 ```
 
 - Fedora's Rust (1.99, no rustup; on the Ubuntu Surface: rustup, `~/.cargo/bin`).
-  Needs `opusenc`, `metaflac` and `ffmpeg` (for `format=fmp4`) on PATH
+  Needs `opusenc` and `metaflac` on PATH (the tests also ffmpeg/ffprobe)
 - Tests: `cargo test` (~10 s). `tests/make-fixtures.sh` generates a small fake
   library (sine waves: Picard and lowercase keys, ReplayGain/R128 tags,
   multi-disc, curly quotes, non-ASCII, AAC/MP3, an AAC duplicate of a FLAC
@@ -190,30 +190,44 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   conversion at low priority via the unit's Nice=10; per-person logins;
   the admin page.)
 
-## Fragmented MP4 for LocalBeat TV (built 2026-11-26, not yet on the Mac)
+## Fragmented MP4 for LocalBeat TV (built 2026-11-27, not yet on the Mac)
 
 - **`stream?id=…&format=fmp4`**, declared as the extension
   **`localbeatFmp4`** (v1). For LocalBeat TV (Vega OS, LocalBeatTV repo): its
   player refuses `http://` URLs and raw FLAC/MP3 bytes through MediaSource,
-  but plays fragmented MP4. `src/fmp4.rs` runs `ffmpeg -i FILE -map 0:a:0
-  -map_metadata -1 -c:a copy -frag_duration 1000000 -f mp4 -movflags
-  frag_keyframe+delay_moov+default_base_moof pipe:1` and streams its output
-  (`audio/mp4`, chunked, `Accept-Ranges: none`, no Range; HEAD doesn't run
-  ffmpeg; ffmpeg is killed if the player hangs up).
-- **Never re-encoded**: the packets are the source's bit for bit. FLAC
-  stays FLAC (`codecs="flac"`), AAC/ALAC as they are, MP3 as MP3
-  (`mp4a.40.34`). Only `.flac`, `.m4a`, `.mp3`; others get an error;
-  `.m4p` is never in the library. `format=raw` and `download` unchanged.
-- Found while building: without `-frag_duration` ffmpeg puts a whole
-  audio-only song in one fragment (nothing playable until the end).
-  `delay_moov` instead of `empty_moov` keeps the edit list, so AAC's encoder
-  priming is trimmed (decoded AAC = the source's); MP3's LAME gapless header
-  can't be carried, so ~25 ms of priming and the end padding play as silence.
-  Not yet tried on the Vega device: the spike used `empty_moov`.
-- Tests: `tests/fmp4.rs` (own small library made with ffmpeg: packet
-  hashes equal, decoded audio equal for FLAC/AAC, contained for MP3; boxes
-  ftyp, moov, then moof + mdat; extension, raw, HEAD). setup.sh installs
-  `ffmpeg-free` unless an ffmpeg is already there.
+  but plays fragmented MP4. Reply: `audio/mp4`, chunked, `Accept-Ranges:
+  none`, no Range; HEAD sends only the headers.
+- **Never re-encoded**: the coded frames are the source's bit for bit.
+  FLAC stays FLAC (`fLaC` + `dfLa`, `codecs="flac"`), AAC/ALAC keep the
+  `.m4a`'s own sample entry, MP3 is `mp4a` object type 0x6B
+  (`mp4a.40.34`). Only `.flac`, `.m4a`, `.mp3`; others get an error, as do
+  DRM/unknown `.m4a` entries; `.m4p` is never in the library. `format=raw`
+  and `download` unchanged.
+- **Done in Rust, not ffmpeg** (`src/fmp4.rs`, 2026-11-27): Fedora's ffmpeg
+  pulls in ~200 packages (GTK, Mesa, LLVM, Tesseract), and the first try
+  (ffmpeg as a subprocess) failed to install on the Mac. Readers: FLAC
+  frames (header CRC-8 + frame CRC-16, ID3v1 at the end tolerated), MP3
+  frames (Layer III; ID3v2/v1, APE skipped; Xing/Info/VBRI frame left out
+  as ffmpeg does), MP4 sample tables (moov anywhere; fragmented sources
+  refused). Writer: the layout of `ffmpeg -c:a copy -movflags
+  frag_keyframe+delay_moov+default_base_moof` (ftyp iso5, moov with empty
+  tables + mvex, then ~1 s moof + mdat pairs).
+- **Gapless via an edit list**: the `.m4a`'s own `elst`, else iTunes'
+  `iTunSMPB` tag (delay 2112 on iTunes AAC), else for MP3 the LAME header's
+  delay + 529 and padding. ffmpeg itself leaves the MP3 one out and doesn't
+  apply edit lists to MP3 in MP4 when decoding (it does for AAC). Whether
+  Vega's player applies them is not yet known.
+- `localbeat-server fmp4 FILE > out.mp4`: the same repack from the command
+  line (checks by hand, or over a whole library).
+- Checked 2026-11-27: 33 random songs copied from the Mac (13 FLAC, 10
+  iTunes AAC, 10 MP3): packets and decoded audio identical to the source
+  (ffmpeg). Then the whole library on the Mac (6285 .flac/.m4a/.mp3, 95
+  min at nice 19): all repack except `Green Day/American Idiot/Letterbomb.m4a`,
+  which is cut short on disk since 2019 (1 MB of a 4.9 MB mdat; the reply
+  carries its first 52 s, then ends with an error). Tests: `tests/fmp4.rs` (own small library made with ffmpeg:
+  packet hashes equal, decoded audio equal for FLAC/AAC, MP3 at the edit
+  list's offset; boxes ftyp, moov, then moof + mdat; extension, raw, HEAD)
+  and unit tests in `fmp4.rs`.
 
 ## Server status (built 2026-11-19; on the Mac since 2026-11-19)
 
