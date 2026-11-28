@@ -8,7 +8,7 @@
 
 use crate::AppState;
 use crate::library::{Album, Catalogue, Song, cover_bytes, fold, iso8601};
-use crate::playlists::{Entry, Lookup, Playlist};
+use crate::playlists;
 use crate::opus::{self, Opus};
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
@@ -17,7 +17,6 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use md5::{Digest, Md5};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -458,209 +457,105 @@ pub const PLAYLIST_SHARING: &str = "localbeatPlaylistSharing";
 /// Our OpenSubsonic extension: `aiEnriched` marker on songs and albums.
 pub const AI_TAGS: &str = "localbeatAiTags";
 
-fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+fn playlist_call(state: &AppState, cat: &Catalogue, method: &str, p: &Params) -> Response {
+    match playlist_reply(state, cat, method, p) {
+        Ok(r) => r,
+        Err(e) => {
+            let c = match e {
+                playlists::Error::NotFound | playlists::Error::UnknownSong(_) | playlists::Error::UnknownUser(_) => code::NOT_FOUND,
+                playlists::Error::NotOwner => code::NOT_AUTHORIZED,
+                playlists::Error::NoName => code::MISSING_PARAM,
+                playlists::Error::NotSetUp | playlists::Error::BadIndex(_) | playlists::Error::Save(_) => code::GENERIC,
+            };
+            error(c, &e.to_string())
+        }
+    }
 }
 
-fn playlist_call(state: &AppState, cat: &Catalogue, method: &str, p: &Params) -> Response {
-    let Some(mut lists) = state.playlists.lock() else {
-        return error(code::GENERIC, "Playlists are not set up on this server");
-    };
+/// Parameters in, JSON out; the rules are in [`playlists::Session`].
+fn playlist_reply(state: &AppState, cat: &Catalogue, method: &str, p: &Params) -> Result<Response, playlists::Error> {
     let me = state.user_of(p.get("u").map(String::as_str).unwrap_or_default());
-    let lookup = Lookup::new(cat);
-    let saved = |r: std::io::Result<()>| {
-        r.map_err(|e| {
-            tracing::warn!("saving a playlist: {e}");
-            error(code::GENERIC, "Couldn't save the playlist")
-        })
-    };
-    match method {
+    let mut s = state.playlists.session(&me, cat, state.user_names())?;
+    // `sharedWith` repeated, or comma-separated; given empty, nobody.
+    let given = p.all("sharedWith");
+    let shared = (!given.is_empty()).then(|| given.iter().flat_map(|v| v.split(',')).map(String::from).collect::<Vec<_>>());
+    let name = p.get("name").map(String::as_str);
+    Ok(match method {
         "getPlaylists" => {
-            let mut shown: Vec<&Playlist> = lists.map.values().filter(|pl| pl.visible_to(&me)).collect();
-            // Mine first, then others', each by name.
-            shown.sort_by_cached_key(|pl| (pl.owner != me, crate::library::sort_key(&pl.name), pl.id.clone()));
-            let list: Vec<Value> = shown.into_iter().map(|pl| playlist_json(pl, &me, &lookup, false)).collect();
+            let list: Vec<Value> = s.list().iter().map(|v| playlist_json(v, cat, false)).collect();
             ok(json!({ "playlists": { "playlist": list } }))
         }
-        "getPlaylist" => match p.get("id").and_then(|id| lists.map.get(id)).filter(|pl| pl.visible_to(&me)) {
-            Some(pl) => ok(json!({ "playlist": playlist_json(pl, &me, &lookup, true) })),
-            None => error(code::NOT_FOUND, "Playlist not found"),
-        },
+        "getPlaylist" => {
+            let Some(id) = p.get("id") else { return Err(playlists::Error::NotFound) };
+            ok(json!({ "playlist": playlist_json(&s.get(id)?, cat, true) }))
+        }
         "createPlaylist" => {
-            let entries = match songs_for(&p.all("songId"), cat) {
-                Ok(e) => e,
-                Err(r) => return r,
-            };
-            let shared = match shared_with(state, p, &me) {
-                Ok(s) => s,
-                Err(r) => return r,
-            };
-            let name = p.get("name").map(|n| n.trim()).filter(|n| !n.is_empty());
-            let mut pl = match p.get("playlistId") {
+            let songs = p.all("songId");
+            let v = match p.get("playlistId") {
                 // An existing one: its songs replaced (how clients reorder).
-                Some(id) => match editable(&lists.map, id, &me) {
-                    Ok(pl) => pl.clone(),
-                    Err(r) => return r,
-                },
-                None => {
-                    let Some(name) = name else { return error(code::MISSING_PARAM, "Missing parameter: name or playlistId") };
-                    let t = now();
-                    Playlist {
-                        id: lists.new_id(),
-                        name: name.to_string(),
-                        comment: String::new(),
-                        owner: me.clone(),
-                        public: false,
-                        shared_with: Vec::new(),
-                        created: t,
-                        changed: t,
-                        entries: Vec::new(),
-                    }
-                }
+                Some(id) => s.replace(id, name, &songs, shared)?,
+                None => s.create(name, &songs, shared)?,
             };
-            if let Some(name) = name {
-                pl.name = name.to_string();
-            }
-            if let Some(s) = shared {
-                pl.shared_with = s;
-            }
-            pl.entries = entries;
-            pl.changed = now();
-            if let Err(r) = saved(lists.put(pl.clone())) {
-                return r;
-            }
-            ok(json!({ "playlist": playlist_json(&pl, &me, &lookup, true) }))
+            ok(json!({ "playlist": playlist_json(&v, cat, true) }))
         }
         "updatePlaylist" => {
-            let Some(id) = p.get("playlistId") else { return error(code::MISSING_PARAM, "Missing parameter: playlistId") };
-            let mut pl = match editable(&lists.map, id, &me) {
-                Ok(pl) => pl.clone(),
-                Err(r) => return r,
-            };
-            let adds = match songs_for(&p.all("songIdToAdd"), cat) {
-                Ok(e) => e,
-                Err(r) => return r,
-            };
-            let shared = match shared_with(state, p, &me) {
-                Ok(s) => s,
-                Err(r) => return r,
-            };
-            // Indices count the songs shown (found), not the missing ones.
-            let shown: Vec<usize> =
-                pl.entries.iter().enumerate().filter(|(_, e)| lookup.find(e).is_some()).map(|(i, _)| i).collect();
-            let mut removed = std::collections::HashSet::new();
-            for i in p.all("songIndexToRemove") {
-                match i.trim().parse::<usize>().ok().and_then(|i| shown.get(i)) {
-                    Some(&stored) => {
-                        removed.insert(stored);
-                    }
-                    None => return error(code::GENERIC, &format!("No song at index {i}")),
-                }
-            }
+            let Some(id) = p.get("playlistId") else { return Ok(error(code::MISSING_PARAM, "Missing parameter: playlistId")) };
             let public = match p.get("public").map(String::as_str) {
                 None => None,
                 Some("true") => Some(true),
                 Some("false") => Some(false),
-                Some(other) => return error(code::GENERIC, &format!("public must be true or false, not {other}")),
+                Some(other) => return Ok(error(code::GENERIC, &format!("public must be true or false, not {other}"))),
             };
-            pl.entries = pl.entries.into_iter().enumerate().filter(|(i, _)| !removed.contains(i)).map(|(_, e)| e).collect();
-            pl.entries.extend(adds);
-            if let Some(name) = p.get("name").map(|n| n.trim()).filter(|n| !n.is_empty()) {
-                pl.name = name.to_string();
+            let mut remove = Vec::new();
+            for i in p.all("songIndexToRemove") {
+                match i.trim().parse::<usize>() {
+                    Ok(n) => remove.push(n),
+                    Err(_) => return Ok(error(code::GENERIC, &format!("No song at index {i}"))),
+                }
             }
-            if let Some(comment) = p.get("comment") {
-                pl.comment = comment.trim().to_string();
-            }
-            if let Some(public) = public {
-                pl.public = public;
-            }
-            if let Some(s) = shared {
-                pl.shared_with = s;
-            }
-            pl.changed = now();
-            match saved(lists.put(pl)) {
-                Ok(()) => ok(json!({})),
-                Err(r) => r,
-            }
+            let edit = playlists::Edit {
+                name: name.map(String::from),
+                comment: p.get("comment").cloned(),
+                public,
+                add: p.all("songIdToAdd").into_iter().map(String::from).collect(),
+                remove,
+                shared_with: shared,
+            };
+            s.edit(id, edit)?;
+            ok(json!({}))
         }
         "deletePlaylist" => {
-            let Some(id) = p.get("id").cloned() else { return error(code::MISSING_PARAM, "Missing parameter: id") };
-            if let Err(r) = editable(&lists.map, &id, &me) {
-                return r;
-            }
-            match saved(lists.remove(&id)) {
-                Ok(()) => ok(json!({})),
-                Err(r) => r,
-            }
+            let Some(id) = p.get("id") else { return Ok(error(code::MISSING_PARAM, "Missing parameter: id")) };
+            s.delete(id)?;
+            ok(json!({}))
         }
         _ => error(code::GENERIC, &format!("Not implemented: {method}")),
-    }
+    })
 }
 
-/// A playlist `me` may change: not found (or not visible) is 70, someone
-/// else's is 50.
-fn editable<'a>(map: &'a HashMap<String, Playlist>, id: &str, me: &str) -> Result<&'a Playlist, Response> {
-    match map.get(id).filter(|pl| pl.visible_to(me)) {
-        None => Err(error(code::NOT_FOUND, "Playlist not found")),
-        Some(pl) if !pl.editable_by(me) => Err(error(code::NOT_AUTHORIZED, "Only its owner can change this playlist")),
-        Some(pl) => Ok(pl),
-    }
-}
-
-/// Song IDs to entries; an unknown ID refuses the whole call (a silently
-/// shorter playlist would mislead).
-fn songs_for(ids: &[&str], cat: &Catalogue) -> Result<Vec<Entry>, Response> {
-    ids.iter()
-        .filter(|id| !id.is_empty())
-        .map(|id| cat.songs.get(*id).map(Entry::of).ok_or_else(|| error(code::NOT_FOUND, &format!("Song not found: {id}"))))
-        .collect()
-}
-
-/// `sharedWith` (repeated, or comma-separated): None when not given; given
-/// empty, nobody. Unknown users refuse the call; the owner is left out.
-fn shared_with(state: &AppState, p: &Params, me: &str) -> Result<Option<Vec<String>>, Response> {
-    let given = p.all("sharedWith");
-    if given.is_empty() {
-        return Ok(None);
-    }
-    let users = state.user_names();
-    let mut out: Vec<String> = Vec::new();
-    for u in given.iter().flat_map(|v| v.split(',')).map(str::trim).filter(|u| !u.is_empty() && *u != me) {
-        if !users.iter().any(|x| x == u) {
-            return Err(error(code::NOT_FOUND, &format!("No such user: {u}")));
-        }
-        if !out.iter().any(|x| x == u) {
-            out.push(u.to_string());
-        }
-    }
-    Ok(Some(out))
-}
-
-fn playlist_json(pl: &Playlist, me: &str, lookup: &Lookup, with_songs: bool) -> Value {
-    let found: Vec<&Song> = pl.entries.iter().filter_map(|e| lookup.find(e)).collect();
-    let mut v = json!({
+fn playlist_json(v: &playlists::View, cat: &Catalogue, with_songs: bool) -> Value {
+    let pl = &v.playlist;
+    let mut j = json!({
         "id": pl.id,
         "name": pl.name,
         "comment": pl.comment,
         "owner": pl.owner,
         "public": pl.public,
-        "songCount": found.len(),
-        "duration": found.iter().map(|s| s.duration_secs).sum::<u64>(),
+        "songCount": v.songs.len(),
+        "duration": v.songs.iter().map(|s| s.duration_secs).sum::<u64>(),
         "created": iso8601(pl.created),
         "changed": iso8601(pl.changed),
-        "readonly": !pl.editable_by(me),
-        "missing": pl.entries.len() - found.len(),
+        "readonly": v.readonly,
+        "missing": v.missing,
     });
-    if pl.editable_by(me) {
-        v["sharedWith"] = json!(pl.shared_with);
+    if !v.readonly {
+        j["sharedWith"] = json!(pl.shared_with);
     }
-    if let Some(a) = found.iter().filter_map(|s| lookup.cat.albums.get(&s.album_id)).find(|a| a.cover.is_some()) {
-        v["coverArt"] = json!(a.id);
+    if let Some(a) = v.songs.iter().filter_map(|s| cat.albums.get(&s.album_id)).find(|a| a.cover.is_some()) {
+        j["coverArt"] = json!(a.id);
     }
     if with_songs {
-        v["entry"] = Value::Array(
-            found.iter().filter_map(|s| lookup.cat.albums.get(&s.album_id).map(|a| song_json(s, a))).collect(),
-        );
+        j["entry"] = Value::Array(v.songs.iter().filter_map(|s| cat.albums.get(&s.album_id).map(|a| song_json(s, a))).collect());
     }
-    v
+    j
 }
