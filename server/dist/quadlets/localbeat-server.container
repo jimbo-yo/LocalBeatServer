@@ -1,0 +1,56 @@
+# LocalBeat prod server — Podman Quadlet for Fedora Server.
+# Installed to /etc/containers/systemd/localbeat-server.container by install.sh
+# (systemd generates localbeat-server.service from this file).
+#
+# Note: remove /etc/systemd/system/localbeat-server.service before cutting prod
+# over, otherwise the static unit shadows this generated Quadlet unit.
+
+[Unit]
+Description=LocalBeat music server (prod container)
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/srv/music
+
+[Container]
+# Swap to ghcr.io/<user>/localbeat-server:prod (and optionally AutoUpdate=registry)
+# once GitHub Actions CI/CD is publishing images.
+Image=localhost/localbeat-server:prod
+ContainerName=localbeat-server
+
+# Replaced by install.sh with the host `localbeat` user's UID/GID so existing
+# permissions on /etc/localbeat, /var/cache/localbeat, and /var/lib/localbeat work.
+User=__LOCALBEAT_UID__
+Group=__LOCALBEAT_GID__
+
+PublishPort=4533:4533
+Environment=RUST_LOG=info,lofty=error
+
+# Reload logins & users file on `systemctl reload localbeat-server` (used by localbeat-people).
+ReloadSignal=SIGHUP
+
+# Music & config are read-only; only cache and playlists/state are writable.
+Volume=/srv/music:/srv/music:ro
+Volume=/etc/localbeat/server.toml:/etc/localbeat/server.toml:ro
+Volume=/etc/localbeat/people:/etc/localbeat/people:ro
+Volume=/etc/localbeat/users:/etc/localbeat/users:ro
+Volume=/var/cache/localbeat:/var/cache/localbeat:rw
+Volume=/var/lib/localbeat:/var/lib/localbeat:rw
+
+# Keep the root filesystem read-only and drop all Linux capabilities.
+ReadOnly=true
+Tmpfs=/tmp
+DropCapability=ALL
+NoNewPrivileges=true
+
+# Avoid relabeling the 800 GB /srv/music XFS volume (and breaking SSH writer access).
+SecurityLabelDisable=true
+
+[Service]
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=multi-user.target

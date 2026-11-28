@@ -5,6 +5,7 @@
 
 pub mod clock;
 pub mod config;
+pub mod fmp4;
 pub mod layout;
 pub mod library;
 pub mod opus;
