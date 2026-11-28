@@ -16,6 +16,7 @@ pub mod retag;
 pub mod stamp;
 pub mod status;
 pub mod subsonic;
+pub mod tags;
 
 use anyhow::Result;
 use axum::Router;

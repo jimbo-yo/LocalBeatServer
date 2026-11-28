@@ -6,31 +6,18 @@
 //! or a batch of paths with the same tags and/or cover image:
 //!   {"paths":["Artist/Album/01. Song.flac",...],"genres":[...],"moods":[...],"ai_enriched":"v1","cover_b64":"...","cover_mime":"image/jpeg"}
 //!
-//! Writes GENRE, MOOD, LOCALBEAT_AI_ENRICHED and/or front cover art using the
-//! format's native tag (so custom tags like ACCURATERIP/CDTOC are never lost)
-//! while keeping the file's modified second, so "Recently added" stays intact;
-//! the time moves by a millisecond so the scanner sees the change (`crate::stamp`).
+//! The tags are written by [`crate::tags::write`] (each format's own tag, the
+//! modified second kept); this module reads the requests, checks the paths and
+//! writes the album folder's cover file.
 
-use anyhow::{Context, Result, anyhow, bail};
-use lofty::TextEncoding;
-use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
-use lofty::file::FileType;
-use lofty::id3::v2::{ExtendedTextFrame, Frame, FrameId, Id3v2Tag, TextInformationFrame};
-use lofty::mp4::{Atom, AtomData, AtomIdent, Ilst, Mp4File};
-use lofty::mpeg::MpegFile;
-use lofty::ogg::tag::VorbisComments;
-use lofty::ogg::{OggPictureStorage, OpusFile, VorbisFile};
-use lofty::picture::{MimeType, Picture, PictureType};
-use lofty::prelude::*;
-use lofty::tag::{ItemKey, Tag};
+use anyhow::{Context, Result, bail};
+use lofty::picture::MimeType;
 use serde::Deserialize;
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use crate::layout::{self, Layout};
-
-pub const AI_ENRICHED_KEY: &str = "LOCALBEAT_AI_ENRICHED";
+use crate::tags;
 
 const MAX_COVER_BYTES: usize = 15 * 1024 * 1024;
 
@@ -60,30 +47,6 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(Some(Option::<String>::deserialize(d)?))
-}
-
-fn parse_relaxed() -> ParseOptions {
-    ParseOptions::new().parsing_mode(ParsingMode::Relaxed)
-}
-
-fn mp4_freeform(name: &'static str) -> AtomIdent<'static> {
-    AtomIdent::Freeform {
-        mean: Cow::Borrowed("com.apple.iTunes"),
-        name: Cow::Borrowed(name),
-    }
-}
-
-fn split_multi(raw: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for s in raw {
-        for part in s.split([';', '\0']) {
-            let p = part.trim();
-            if !p.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(p)) {
-                out.push(p.to_string());
-            }
-        }
-    }
-    out
 }
 
 /// Decodes standard base64 (ignoring ASCII whitespace) up to `MAX_COVER_BYTES`.
@@ -157,13 +120,6 @@ fn detect_mime(bytes: &[u8], hint: Option<&str>) -> Result<MimeType> {
     bail!("unrecognized cover image format")
 }
 
-fn make_front_picture(bytes: &[u8], mime: &MimeType) -> Picture {
-    Picture::unchecked(bytes.to_vec())
-        .pic_type(PictureType::CoverFront)
-        .mime_type(mime.clone())
-        .build()
-}
-
 fn cover_file_name(mime: &MimeType) -> &'static str {
     match mime {
         MimeType::Png => "cover.png",
@@ -181,327 +137,6 @@ fn write_folder_cover(dir: &Path, bytes: &[u8], mime: &MimeType) -> Result<()> {
     // Remove stale alternate extension so server's cover lookup always picks the new one.
     let alt = if name == "cover.png" { "cover.jpg" } else { "cover.png" };
     let _ = std::fs::remove_file(dir.join(alt));
-    Ok(())
-}
-
-/// Reads multi-value `MOOD` from any tag type lofty supports.
-pub fn read_moods(tag: &Tag) -> Vec<String> {
-    split_multi(tag.get_strings(ItemKey::Mood).map(str::to_string))
-}
-
-/// Reads `LOCALBEAT_AI_ENRICHED` directly from the format's native tag.
-pub fn read_ai_enriched_path(path: &Path, file_type: FileType) -> Option<String> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let opts = parse_relaxed();
-    match file_type {
-        FileType::Flac => {
-            let flac = lofty::flac::FlacFile::read_from(&mut f, opts).ok()?;
-            flac.vorbis_comments()?.get(AI_ENRICHED_KEY).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-        }
-        FileType::Vorbis => {
-            let v = VorbisFile::read_from(&mut f, opts).ok()?;
-            v.vorbis_comments().get(AI_ENRICHED_KEY).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-        }
-        FileType::Opus => {
-            let o = OpusFile::read_from(&mut f, opts).ok()?;
-            o.vorbis_comments().get(AI_ENRICHED_KEY).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-        }
-        FileType::Mpeg => {
-            let m = MpegFile::read_from(&mut f, opts).ok()?;
-            let id3 = m.id3v2()?;
-            id3.iter().find_map(|frame| match frame {
-                Frame::UserText(u) if u.description.eq_ignore_ascii_case(AI_ENRICHED_KEY) => {
-                    let t = u.content.trim();
-                    (!t.is_empty()).then(|| t.to_string())
-                }
-                _ => None,
-            })
-        }
-        FileType::Mp4 => {
-            let m = Mp4File::read_from(&mut f, opts).ok()?;
-            let ilst = m.ilst()?;
-            let atom = ilst.get(&mp4_freeform(AI_ENRICHED_KEY))?;
-            atom.data().find_map(|d| match d {
-                AtomData::UTF8(s) | AtomData::UTF16(s) => {
-                    let t = s.trim();
-                    (!t.is_empty()).then(|| t.to_string())
-                }
-                _ => None,
-            })
-        }
-        _ => None,
-    }
-}
-
-/// Writes genres, moods, and/or the AI-enriched marker into `path`, keeping
-/// its modified second (`crate::stamp::nudged`).
-pub fn write_tags(
-    path: &Path,
-    genres: Option<&[String]>,
-    moods: Option<&[String]>,
-    ai_enriched: Option<Option<&str>>,
-) -> Result<()> {
-    write_tags_and_cover(path, genres, moods, ai_enriched, None)
-}
-
-/// Writes genres, moods, AI-enriched marker, and/or front cover art into `path`,
-/// keeping its modified second (`crate::stamp::nudged`).
-pub fn write_tags_and_cover(
-    path: &Path,
-    genres: Option<&[String]>,
-    moods: Option<&[String]>,
-    ai_enriched: Option<Option<&str>>,
-    cover: Option<(&[u8], &MimeType)>,
-) -> Result<()> {
-    let orig_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    let probe = lofty::probe::Probe::open(path)
-        .with_context(|| format!("opening {}", path.display()))?
-        .guess_file_type()
-        .with_context(|| format!("detecting format of {}", path.display()))?;
-    let ft = probe.file_type().ok_or_else(|| anyhow!("unsupported audio format: {}", path.display()))?;
-
-    let clean = |xs: Option<&[String]>| -> Option<Vec<String>> {
-        xs.map(|v| v.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
-    };
-    let gs = clean(genres);
-    let ms = clean(moods);
-    let marker = ai_enriched.map(|o| o.map(str::trim).filter(|s| !s.is_empty()));
-
-    match ft {
-        FileType::Flac => {
-            let mut flac = {
-                let mut f = std::fs::File::open(path)?;
-                lofty::flac::FlacFile::read_from(&mut f, parse_relaxed())
-                    .with_context(|| format!("reading FLAC {}", path.display()))?
-            };
-            if gs.is_some() || ms.is_some() || marker.is_some() {
-                if flac.vorbis_comments().is_none() {
-                    flac.set_vorbis_comments(VorbisComments::new());
-                }
-                edit_vorbis(flac.vorbis_comments_mut().unwrap(), gs.as_deref(), ms.as_deref(), marker);
-            }
-            if let Some((bytes, mime)) = cover {
-                let pic = make_front_picture(bytes, mime);
-                let _ = flac.remove_picture_type(PictureType::CoverFront);
-                flac.insert_picture(pic, None)
-                    .with_context(|| format!("embedding cover in FLAC {}", path.display()))?;
-            }
-            flac.save_to_path(path, WriteOptions::default())
-                .with_context(|| format!("saving FLAC {}", path.display()))?;
-        }
-        FileType::Vorbis => {
-            let mut v = {
-                let mut f = std::fs::File::open(path)?;
-                VorbisFile::read_from(&mut f, parse_relaxed())
-                    .with_context(|| format!("reading Ogg Vorbis {}", path.display()))?
-            };
-            edit_vorbis(v.vorbis_comments_mut(), gs.as_deref(), ms.as_deref(), marker);
-            if let Some((bytes, mime)) = cover {
-                let pic = make_front_picture(bytes, mime);
-                let _ = v.vorbis_comments_mut().remove_picture_type(PictureType::CoverFront);
-                v.vorbis_comments_mut()
-                    .insert_picture(pic, None)
-                    .with_context(|| format!("embedding cover in Ogg Vorbis {}", path.display()))?;
-            }
-            v.save_to_path(path, WriteOptions::default())
-                .with_context(|| format!("saving Ogg Vorbis {}", path.display()))?;
-        }
-        FileType::Opus => {
-            let mut o = {
-                let mut f = std::fs::File::open(path)?;
-                OpusFile::read_from(&mut f, parse_relaxed())
-                    .with_context(|| format!("reading Opus {}", path.display()))?
-            };
-            edit_vorbis(o.vorbis_comments_mut(), gs.as_deref(), ms.as_deref(), marker);
-            if let Some((bytes, mime)) = cover {
-                let pic = make_front_picture(bytes, mime);
-                let _ = o.vorbis_comments_mut().remove_picture_type(PictureType::CoverFront);
-                o.vorbis_comments_mut()
-                    .insert_picture(pic, None)
-                    .with_context(|| format!("embedding cover in Opus {}", path.display()))?;
-            }
-            o.save_to_path(path, WriteOptions::default())
-                .with_context(|| format!("saving Opus {}", path.display()))?;
-        }
-        FileType::Mpeg => {
-            let mut mpeg = {
-                let mut f = std::fs::File::open(path)?;
-                MpegFile::read_from(&mut f, parse_relaxed())
-                    .with_context(|| format!("reading MP3 {}", path.display()))?
-            };
-            if mpeg.id3v2().is_none() {
-                mpeg.set_id3v2(Id3v2Tag::new());
-            }
-            let id3 = mpeg.id3v2_mut().unwrap();
-            fix_id3_languages_in_place(id3);
-            edit_id3(id3, gs.as_deref(), ms.as_deref(), marker);
-            if let Some((bytes, mime)) = cover {
-                let pic = make_front_picture(bytes, mime);
-                id3.retain(|f| !matches!(f, Frame::Picture(p) if p.picture.pic_type() == PictureType::CoverFront));
-                id3.insert(Frame::Picture(lofty::id3::v2::AttachedPictureFrame::new(
-                    TextEncoding::UTF8,
-                    pic,
-                )));
-            }
-            save_id3_mp3(id3, path)
-                .with_context(|| format!("saving MP3 {}", path.display()))?;
-        }
-        FileType::Mp4 => {
-            let mut mp4 = {
-                let mut f = std::fs::File::open(path)?;
-                Mp4File::read_from(&mut f, parse_relaxed())
-                    .with_context(|| format!("reading MP4 {}", path.display()))?
-            };
-            if mp4.ilst().is_none() {
-                mp4.set_ilst(Ilst::new());
-            }
-            let ilst = mp4.ilst_mut().unwrap();
-            edit_mp4(ilst, gs.as_deref(), ms.as_deref(), marker);
-            if let Some((bytes, mime)) = cover {
-                let pic = make_front_picture(bytes, mime);
-                let covr = AtomIdent::Fourcc(*b"covr");
-                let _ = ilst.remove(&covr);
-                ilst.replace_atom(Atom::new(covr, AtomData::Picture(pic)));
-            }
-            mp4.ilst().unwrap().save_to_path(path, WriteOptions::default())
-                .with_context(|| format!("saving MP4 {}", path.display()))?;
-        }
-        other => bail!("retagging {other:?} is not supported ({})", path.display()),
-    }
-
-    if let Some(mtime) = orig_mtime {
-        // Keep the modified second ("Recently added"), moved a millisecond so the
-        // song's stamp changes even with no ctime (crate::stamp).
-        let _ = std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(crate::stamp::nudged(mtime)));
-    }
-    Ok(())
-}
-
-fn edit_vorbis(vc: &mut VorbisComments, genres: Option<&[String]>, moods: Option<&[String]>, marker: Option<Option<&str>>) {
-    if let Some(gs) = genres {
-        let _ = vc.remove("GENRE");
-        for g in gs {
-            vc.push("GENRE".to_string(), g.clone());
-        }
-    }
-    if let Some(ms) = moods {
-        let _ = vc.remove("MOOD");
-        for m in ms {
-            vc.push("MOOD".to_string(), m.clone());
-        }
-    }
-    if let Some(m) = marker {
-        let _ = vc.remove(AI_ENRICHED_KEY);
-        if let Some(val) = m {
-            vc.insert(AI_ENRICHED_KEY.to_string(), val.to_string());
-        }
-    }
-}
-
-fn edit_id3(id3: &mut Id3v2Tag, genres: Option<&[String]>, moods: Option<&[String]>, marker: Option<Option<&str>>) {
-    if let Some(gs) = genres {
-        let genre_id = FrameId::Valid(Cow::Borrowed("TCON"));
-        let _ = id3.remove(&genre_id);
-        if !gs.is_empty() {
-            id3.insert(Frame::Text(TextInformationFrame::new(genre_id, TextEncoding::UTF8, gs.join("\0"))));
-        }
-    }
-    if let Some(ms) = moods {
-        let mood_id = FrameId::Valid(Cow::Borrowed("TMOO"));
-        let _ = id3.remove(&mood_id);
-        if !ms.is_empty() {
-            id3.insert(Frame::Text(TextInformationFrame::new(mood_id, TextEncoding::UTF8, ms.join("\0"))));
-        }
-    }
-    if let Some(m) = marker {
-        id3.retain(|f| !matches!(f, Frame::UserText(u) if u.description.eq_ignore_ascii_case(AI_ENRICHED_KEY)));
-        if let Some(val) = m {
-            id3.insert(Frame::UserText(ExtendedTextFrame::new(
-                TextEncoding::UTF8,
-                AI_ENRICHED_KEY.to_string(),
-                val.to_string(),
-            )));
-        }
-    }
-}
-
-fn edit_mp4(ilst: &mut Ilst, genres: Option<&[String]>, moods: Option<&[String]>, marker: Option<Option<&str>>) {
-    if let Some(gs) = genres {
-        if gs.is_empty() {
-            ilst.remove_genre();
-        } else {
-            ilst.set_genre(gs.join("; "));
-        }
-    }
-    if let Some(ms) = moods {
-        let mood_ident = mp4_freeform("MOOD");
-        let _ = ilst.remove(&mood_ident);
-        if !ms.is_empty() {
-            ilst.replace_atom(Atom::new(mood_ident, AtomData::UTF8(ms.join("; "))));
-        }
-    }
-    if let Some(m) = marker {
-        let ai_ident = mp4_freeform(AI_ENRICHED_KEY);
-        let _ = ilst.remove(&ai_ident);
-        if let Some(val) = m {
-            ilst.replace_atom(Atom::new(ai_ident, AtomData::UTF8(val.to_string())));
-        }
-    }
-}
-
-fn fix_id3_languages_in_place(id3: &mut Id3v2Tag) {
-    let valid = |l: &[u8; 3]| l.iter().all(|b| b.is_ascii_alphabetic());
-    id3.retain_mut(|frame| {
-        match frame {
-            Frame::Comment(c) if !valid(&c.language) => c.language = lofty::tag::items::UNKNOWN_LANGUAGE,
-            Frame::UnsynchronizedText(u) if !valid(&u.language) => u.language = lofty::tag::items::UNKNOWN_LANGUAGE,
-            _ => {}
-        }
-        true
-    });
-}
-
-/// Saves an ID3v2 tag to an MP3 file. Uses lofty's `save_to_path` first; if
-/// lofty's content-only format sniffer fails (e.g. old MP3s with zero padding
-/// between the ID3v2 tag and the first MPEG frame), rewrites the leading ID3v2
-/// block atomically via `dump_to` while keeping every audio byte intact.
-fn save_id3_mp3(id3: &Id3v2Tag, path: &Path) -> Result<()> {
-    if id3.save_to_path(path, WriteOptions::default()).is_ok() {
-        return Ok(());
-    }
-    let orig = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut off = 0usize;
-    while off + 10 <= orig.len() && &orig[off..off + 3] == b"ID3" {
-        let ver = orig[off + 3];
-        let flags = orig[off + 5];
-        let b = &orig[off + 6..off + 10];
-        if b.iter().any(|&x| x & 0x80 != 0) {
-            break;
-        }
-        let body = ((b[0] as usize) << 21)
-            | ((b[1] as usize) << 14)
-            | ((b[2] as usize) << 7)
-            | (b[3] as usize);
-        let footer = if ver >= 4 && (flags & 0x10 != 0) { 10 } else { 0 };
-        let next = off.saturating_add(10).saturating_add(body).saturating_add(footer);
-        if next > orig.len() {
-            break;
-        }
-        off = next;
-    }
-    let mut out = Vec::with_capacity(orig.len() + 4096);
-    id3.dump_to(&mut out, WriteOptions::default())
-        .with_context(|| format!("encoding ID3v2 tag for {}", path.display()))?;
-    out.extend_from_slice(&orig[off..]);
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("track.mp3");
-    let tmp = parent.join(format!(".{name}.retag.tmp"));
-    let orig_perms = std::fs::metadata(path).map(|m| m.permissions()).ok();
-    std::fs::write(&tmp, &out).with_context(|| format!("writing {}", tmp.display()))?;
-    if let Some(perms) = orig_perms {
-        let _ = std::fs::set_permissions(&tmp, perms);
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
 
@@ -553,7 +188,8 @@ pub fn process_stream(layout: &Layout, reader: impl BufRead, mut writer: impl Wr
                 continue;
             }
             for (folder, full) in targets {
-                match write_tags_and_cover(&full, req.genres.as_deref(), req.moods.as_deref(), marker, cover_ref) {
+                let change = tags::Change { genres: req.genres.as_deref(), moods: req.moods.as_deref(), ai_enriched: marker, cover: cover_ref };
+                match tags::write(&full, &change) {
                     Ok(()) => {
                         if let Some((bytes, mime)) = cover_ref {
                             if let Some(dir) = full.parent() {
@@ -596,44 +232,6 @@ mod tests {
         let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         assert_eq!(detect_mime(&png, None).unwrap(), MimeType::Png);
         assert!(detect_mime(b"not an image", None).is_err());
-    }
-
-    #[test]
-    fn retag_handles_zero_padded_mp3() {
-        let dir = tempfile::tempdir().unwrap();
-        let mp3 = dir.path().join("padded.mp3");
-        // Build an ID3v2.4 header + 512 bytes of zero padding + fake MPEG audio bytes
-        // (reproduces old MP3s where lofty's content-only sniffer fails on save_to_path).
-        let mut init_tag = Id3v2Tag::new();
-        init_tag.insert(Frame::Text(TextInformationFrame::new(
-            FrameId::Valid(Cow::Borrowed("TIT2")),
-            TextEncoding::UTF8,
-            "Going Through the Motions".to_string(),
-        )));
-        let mut bytes = Vec::new();
-        init_tag.dump_to(&mut bytes, WriteOptions::default()).unwrap();
-        // Valid 128 kbps / 44.1 kHz MPEG1 Layer 3 frame is 417 bytes; put 512 bytes of
-        // zero padding ahead of it so lofty's content-only sniffer fails on save_to_path.
-        let mut frame = vec![0xFF, 0xFB, 0x90, 0x00];
-        frame.resize(417, 0xAA);
-        let audio = [vec![0u8; 512], frame.clone(), frame].concat();
-        bytes.extend_from_slice(&audio);
-        std::fs::write(&mp3, &bytes).unwrap();
-
-        let genres = vec!["Soundtrack & Stage".to_string(), "Musical Theatre".to_string()];
-        let moods = vec!["Playful".to_string(), "Upbeat".to_string()];
-        write_tags(&mp3, Some(&genres), Some(&moods), Some(Some("v1"))).unwrap();
-
-        let after = std::fs::read(&mp3).unwrap();
-        assert!(after.ends_with(&audio), "audio bytes preserved verbatim");
-        assert_eq!(read_ai_enriched_path(&mp3, FileType::Mpeg).as_deref(), Some("v1"));
-        let mut f = std::fs::File::open(&mp3).unwrap();
-        let parsed = MpegFile::read_from(&mut f, parse_relaxed()).unwrap();
-        let id3 = parsed.id3v2().unwrap();
-        assert_eq!(
-            id3.get_text(&FrameId::Valid(Cow::Borrowed("TIT2"))).as_deref(),
-            Some("Going Through the Motions")
-        );
     }
 
     #[test]
