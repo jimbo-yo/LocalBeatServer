@@ -287,7 +287,7 @@ async fn retag_preserves_mtime_and_serves_moods_and_ai_enriched() {
         serde_json::json!({"path": m4a_rel, "genres": ["Rock", "Classic Rock"], "moods": ["Nostalgic", "Chill"], "ai_enriched": "v1"}),
     );
     let mut out = Vec::new();
-    localbeat_server::retag::process_stream(&root, payload.as_bytes(), &mut out).unwrap();
+    localbeat_server::retag::process_stream(&localbeat_server::layout::Layout::new(&root), payload.as_bytes(), &mut out).unwrap();
     let out_str = String::from_utf8(out).unwrap();
     assert!(out_str.contains("updated FLAC/Bruce Springsteen/Born to Run/01."), "{out_str}");
     assert!(out_str.contains("updated Miscellaneous/"), "{out_str}");
@@ -325,7 +325,7 @@ async fn retag_preserves_mtime_and_serves_moods_and_ai_enriched() {
         serde_json::json!({"path": m4a_rel, "cover_b64": png_b64, "cover_mime": "image/png"}),
     );
     let mut out2 = Vec::new();
-    localbeat_server::retag::process_stream(&root, cover_payload.as_bytes(), &mut out2).unwrap();
+    localbeat_server::retag::process_stream(&localbeat_server::layout::Layout::new(&root), cover_payload.as_bytes(), &mut out2).unwrap();
     let out2_str = String::from_utf8(out2).unwrap();
     assert!(out2_str.contains("updated Miscellaneous/"), "{out2_str}");
     let mp3_dir = root.join("Miscellaneous").join(&mp3_rel).parent().unwrap().to_path_buf();

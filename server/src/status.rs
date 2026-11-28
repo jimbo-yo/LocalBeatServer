@@ -82,19 +82,14 @@ fn read_backup_status(path: &Path) -> Option<Value> {
 /// Folders, disks and the conversion: reads the file system (blocking).
 fn measure(state: &AppState, cat: &Catalogue) -> Value {
     let mut folders: Vec<(String, &'static str, PathBuf)> = Vec::new();
-    for lib in &state.config.libraries {
-        let name = lib.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| lib.display().to_string());
-        folders.push((name, "library", lib.clone()));
+    for folder in crate::layout::LibraryFolder::ALL {
+        folders.push((folder.name().into(), "library", state.layout.folder(folder)));
     }
-    // Writers move songs taken out of the library to <music>/Removed (host/
-    // localbeat-writer-session): they still take space until emptied.
-    let mut parents: Vec<&Path> = state.config.libraries.iter().filter_map(|l| l.parent()).collect();
-    parents.dedup();
-    for p in parents {
-        let removed = p.join("Removed");
-        if removed.is_dir() && !folders.iter().any(|f| f.2 == removed) {
-            folders.push(("Removed".into(), "removed", removed));
-        }
+    // Songs taken out of the library (`localbeat-server remove`): they still
+    // take space until emptied.
+    let removed = state.layout.removed();
+    if removed.is_dir() {
+        folders.push(("Removed".into(), "removed", removed));
     }
     folders.push(("Opus copies".into(), "cache", state.config.cache.join("opus")));
 

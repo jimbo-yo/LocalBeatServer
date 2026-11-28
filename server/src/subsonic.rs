@@ -353,7 +353,7 @@ fn stream_growing(job: Arc<opus::Job>) -> Response {
 fn mime(suffix: &str) -> &'static str {
     match suffix {
         "flac" => "audio/flac",
-        "opus" | "ogg" => "audio/ogg",
+        "opus" | "ogg" | "oga" => "audio/ogg",
         "m4a" => "audio/mp4",
         "mp3" => "audio/mpeg",
         _ => "application/octet-stream",

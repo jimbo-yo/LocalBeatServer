@@ -256,6 +256,7 @@ def path_size_bytes(path):
 def discover_music_units():
     """Return sorted list of (rel_unit_key, abs_path, size_bytes) under FLAC & Miscellaneous."""
     units = []
+    # The library folders' names are defined by the server: server/src/layout.rs.
     for sub in ("FLAC", "Miscellaneous"):
         base = os.path.join(MUSIC_DIR, sub)
         if not os.path.isdir(base):

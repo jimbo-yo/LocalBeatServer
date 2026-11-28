@@ -2,6 +2,7 @@
 //! there: every file reads, and only lossy duplicates are left out. Skipped
 //! quietly on other computers.
 
+use localbeat_server::layout::{Layout, is_playable};
 use localbeat_server::library::scan;
 use std::path::PathBuf;
 
@@ -13,15 +14,14 @@ fn real_library() {
         eprintln!("no ~/Music/FLAC: skipped");
         return;
     }
-    let audio = ["flac", "opus", "ogg", "m4a", "mp3"];
     let files: Vec<PathBuf> = libs
         .iter()
         .flat_map(|l| walkdir::WalkDir::new(l).follow_links(true).into_iter().filter_map(Result::ok))
         .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
-        .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| audio.contains(&x.to_lowercase().as_str())))
+        .filter(|p| is_playable(p))
         .collect();
-    let cat = scan(&libs, None);
+    let cat = scan(&Layout::new(home.join("Music")), None);
     let kept: std::collections::HashSet<&PathBuf> = cat.songs.values().map(|s| &s.path).collect();
     let dropped: Vec<&PathBuf> = files.iter().filter(|p| !kept.contains(p)).collect();
     for p in &dropped {

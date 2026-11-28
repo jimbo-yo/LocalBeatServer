@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use crate::layout::Layout;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,7 +12,13 @@ pub struct Config {
     /// Where to listen. On the Mac: all addresses ("0.0.0.0:4533"), the firewall
     /// deciding who gets in; on the laptop, loopback.
     pub listen: SocketAddr,
-    /// Music folders (the FLAC library, Miscellaneous). Read only.
+    /// The music folder, holding FLAC, Miscellaneous and Removed (see
+    /// `layout.rs`). Read only.
+    #[serde(default)]
+    pub music: Option<PathBuf>,
+    /// The old setting, before `music`: still read when it names the FLAC and
+    /// Miscellaneous folders of one music folder.
+    #[serde(default)]
     pub libraries: Vec<PathBuf>,
     /// Converted Opus files and temporary files. Disposable: delete it and it rebuilds.
     pub cache: PathBuf,
@@ -57,13 +64,20 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let config: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        if config.libraries.is_empty() {
-            bail!("{}: no libraries", path.display());
-        }
+        config.layout().with_context(|| path.display().to_string())?;
         if config.users.is_empty() && config.people.is_none() {
             bail!("{}: no [[user]] and no people folder", path.display());
         }
         Ok(config)
+    }
+
+    /// Where the library lives: `music`, else the old `libraries`.
+    pub fn layout(&self) -> Result<Layout> {
+        match (&self.music, self.libraries.is_empty()) {
+            (Some(_), false) => bail!("both music and libraries: keep only music"),
+            (Some(music), true) => Ok(Layout::new(music)),
+            (None, _) => Layout::from_libraries(&self.libraries),
+        }
     }
 
     /// Everyone who can log in: the `[[user]]`s, then the people folder.

@@ -165,7 +165,12 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   keeps 4533), same `dev` login as `dev/navidrome`, `workers = 1` (the first
   start converts the whole library in the background). Phone:
   `adb reverse tcp:4534 tcp:4534`, LocalBeat address `http://127.0.0.1:4534`
-- Code: `config.rs` (TOML), `library.rs` (scan with lofty, album grouping,
+- Code: `config.rs` (TOML; `music = "/srv/music"`, the old `libraries =
+  [".../FLAC", ".../Miscellaneous"]` still read when it names one music
+  folder), **`layout.rs`** (the library on disk, the one place for it: music
+  folder, FLAC / Miscellaneous / Removed, playable vs music files, song paths
+  always `/`, song ids; see `GLOSSARY.md`, `docs/adr/0001`), `remove.rs`
+  (`localbeat-server remove MUSIC`), `library.rs` (scan with lofty, album grouping,
   covers, rescans reuse unchanged files), `opus.rs` (FLAC→Opus like
   flac2phone.sh; background conversion, on-demand jobs streamed while
   converting), `subsonic.rs` (auth, JSON responses like Navidrome's: ping,
@@ -237,9 +242,15 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   Miscellaneous moves to **`/srv/music/Removed/<date-time>/<FLAC|Miscellaneous>/<path>`**
   (outside the libraries, so never scanned); an album folder left with no
   music goes along (cover, log), an emptied artist folder is removed.
-  Refused: `..`, `.`, absolute, non-music files; symlinks not followed.
+  Refused: `..`, `.`, absolute, `\`, non-music files; symlinks not followed.
   Undo = move back + scan. `localbeat-writers upgrade` rewrites older
-  rrsync lines (setup.sh runs it). Tests in `host/test-writers.sh` (39)
+  rrsync lines (setup.sh runs it). Since 2026-11-28 the removing is done by
+  **`localbeat-server remove /srv/music`** (`src/remove.rs`, tests
+  `tests/remove.rs`); the session script only hands each command on.
+  **Installing that on the Mac: the new binary first (`install.sh`), then
+  `setup.sh`** (the new session script calls `localbeat-server remove`).
+  Tests in `host/test-writers.sh` (29: the keys and which program each
+  command reaches)
 
 - **`host/localbeat-writers add NAME [KEY.pub]`** (also `remove`, `list`),
   run as the music owner **without sudo** (installed to /usr/local/bin by

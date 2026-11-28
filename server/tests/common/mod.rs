@@ -60,7 +60,8 @@ pub fn server_with(root: &Path, name: &str, change: impl FnOnce(&mut Config)) ->
     let _ = tracing_subscriber::fmt().with_test_writer().with_env_filter("info,lofty=error").try_init();
     let mut config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        libraries: vec![root.join("FLAC"), root.join("Miscellaneous")],
+        music: Some(root.to_path_buf()),
+        libraries: vec![],
         cache: scratch(&format!("{name}-cache")),
         workers: Some(2),
         rescan_minutes: 10,
@@ -74,7 +75,7 @@ pub fn server_with(root: &Path, name: &str, change: impl FnOnce(&mut Config)) ->
         config.playlists = Some(scratch(&format!("{name}-playlists")));
     }
     let state = AppState::new(config).unwrap();
-    let cat = library::scan(&state.config.libraries, None);
+    let cat = library::scan(&state.layout, None);
     *state.catalogue.write().unwrap() = Arc::new(cat);
     Server { app: router(state.clone()), state, root: root.to_path_buf() }
 }
