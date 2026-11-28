@@ -180,18 +180,9 @@ pub fn scan(layout: &Layout, previous: Option<&Catalogue>) -> Catalogue {
 }
 
 fn read_song(path: &Path, folder: LibraryFolder, rel: &str, suffix: &str, stamp: Stamp) -> anyhow::Result<Song> {
-    // A damaged tag (an ID3 year "19__" in one old MP3) makes the normal read
-    // refuse the whole file; read it again skipping what can't be read, rather
-    // than leave the song out. Nothing is guessed: broken items are dropped.
-    let file = match lofty::read_from_path(path) {
-        Ok(f) => f,
-        Err(e) => {
-            let relaxed = lofty::config::ParseOptions::new().parsing_mode(lofty::config::ParsingMode::Relaxed);
-            let f = lofty::probe::Probe::open(path)?.options(relaxed).read().map_err(|_| e)?;
-            tracing::warn!("{}: damaged tags, read what could be read", path.display());
-            f
-        }
-    };
+    // One read: lofty's file for the rest, LocalBeat's own tags from crate::tags
+    // (which also reads damaged tags as far as it can).
+    let (file, own) = crate::tags::open(path)?;
     let props = file.properties();
     let tag = file.primary_tag().or_else(|| file.first_tag());
     let get = |k: ItemKey| tag.and_then(|t| t.get_string(k)).map(|s| s.trim().to_string()).unwrap_or_default();
@@ -204,14 +195,7 @@ fn read_song(path: &Path, folder: LibraryFolder, rel: &str, suffix: &str, stamp:
     };
     // Several ARTIST values (cyanrip writes one per artist) read as "A, B".
     let artist = all(ItemKey::TrackArtist).join(", ");
-    // GENRE may hold up to three values, or one "a; b" value.
-    let genres = all(ItemKey::Genre)
-        .iter()
-        .flat_map(|g| g.split([';', '\0']).map(|x| x.trim().to_string()).collect::<Vec<_>>())
-        .filter(|g| !g.is_empty())
-        .collect();
-    let moods = tag.map(crate::retag::read_moods).unwrap_or_default();
-    let ai_enriched = crate::retag::read_ai_enriched_path(path, file.file_type());
+    let crate::tags::Tags { genres, moods, ai_enriched } = own;
     let pictures = tag.map(|t| t.pictures()).unwrap_or_default();
     Ok(Song {
         id: String::new(),

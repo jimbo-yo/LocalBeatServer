@@ -31,6 +31,9 @@ A song file the server serves and can retag (FLAC, Opus, Ogg, M4A, MP3).
 **Music file**:
 Any song file, playable or not (also DRM-protected M4P, WAV, AIFF); it can be removed, and a folder holding one still counts as holding music.
 
+**LocalBeat tags**:
+The genres, moods and AI-enriched marker LocalBeat Studio writes into songs on the server (with the front cover): the only tags the server ever changes. Genres and moods may hold several values; repeats, ignoring case, count once.
+
 **Version stamp**:
 What tells the server a song file changed (re-ripped, retagged): when it moves, the song is read again and gets a new Opus copy. A retag changes the stamp but not when the song counts as added.
 _Avoid_: mtime (it is only part of it)

@@ -4,6 +4,7 @@ mod common;
 
 use localbeat_server::layout::{Layout, LibraryFolder};
 use localbeat_server::library::{Catalogue, Cover, scan, short_hash};
+use localbeat_server::tags::Change;
 use std::path::Path;
 
 fn catalogue() -> Catalogue {
@@ -199,9 +200,9 @@ fn retags_in_the_same_second_are_seen() {
     let layout = Layout::new(&root);
     let song = |c: &Catalogue| c.songs.values().next().unwrap().clone();
     let first = scan(&layout, None);
-    localbeat_server::retag::write_tags(&path, Some(&["Rock".to_string()]), None, None).unwrap();
+    localbeat_server::tags::write(&path, &Change { genres: Some(&["Rock".to_string()]), ..Default::default() }).unwrap();
     let second = scan(&layout, Some(&first));
-    localbeat_server::retag::write_tags(&path, Some(&["Jazz".to_string()]), None, None).unwrap();
+    localbeat_server::tags::write(&path, &Change { genres: Some(&["Jazz".to_string()]), ..Default::default() }).unwrap();
     let third = scan(&layout, Some(&second));
     let (a, b, c) = (song(&first), song(&second), song(&third));
     assert_eq!(b.size, c.size, "same size: only the stamp's times tell them apart");

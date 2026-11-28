@@ -177,7 +177,12 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   Opus copy's name; retag keeps the modified second but moves it 1 ms, so
   Windows, with no ctime, sees retags too; the one-time rename of copies with
   the old whole-second names in `Converter::prune` goes once the Mac has
-  run it), `opus.rs` (FLAC→Opus like
+  run it), **`tags.rs`** (LocalBeat tags: genres, moods, the AI-enriched
+  marker and the front cover, read and written in each format's own tag;
+  `open` reads a song once for the scanner too; one rule for several values:
+  split on `;` / NUL, repeats ignoring case dropped; tests `tests/tags.rs`,
+  a round trip in FLAC, Opus, Ogg, MP3, M4A), `retag.rs` (`localbeat-server
+  retag`: the requests, path checks, the folder's cover file), `opus.rs` (FLAC→Opus like
   flac2phone.sh; background conversion, on-demand jobs streamed while
   converting), `subsonic.rs` (auth, JSON responses like Navidrome's: ping,
   getLicense, getOpenSubsonicExtensions, getMusicFolders, getAlbumList2,
