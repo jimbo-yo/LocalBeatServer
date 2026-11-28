@@ -3,7 +3,9 @@
 # user (no root, nothing real touched). Run on the Mac from ~/localbeat after
 # copying localbeat-admin, localbeat-people and localbeat-writers there:
 # bash test-admin.sh. Elsewhere: D=path/to/host bash host/test-admin.sh
-# (needs wg, openssl, qrencode, curl, ssh-keygen, python3).
+# (needs wg, openssl, qrencode, curl, ssh-keygen, python3). localbeat-people
+# runs the music server's binary: SERVER_BIN (default
+# /usr/local/bin/localbeat-server).
 set -u
 D=${D:-$HOME/localbeat}
 T=$(mktemp -d); cd "$T"; umask 077
@@ -12,9 +14,10 @@ echo vpn.example.com > endpoint
 mkdir music
 ssh-keygen -q -t ed25519 -N '' -f hostkey
 export WG_CONF=$T/wg0.conf ENDPOINT_FILE=$T/endpoint PEOPLE_DIR=$T/people USERS_FILE=$T/users NO_SYNC=1
+export SERVER_BIN=${SERVER_BIN:-/usr/local/bin/localbeat-server}
 export PEOPLE_CMD=$D/localbeat-people PASSWORD_FILE=$T/pw CERT=$T/c.crt KEY=$T/c.key
 export WRITERS_CMD=$D/localbeat-writers KEYS_FILE=$T/authorized_keys LAN=192.168.1.0/24 LIBRARY=$T/music \
-    RRSYNC=/bin/true MUSIC_DIR=$T/music HOST_KEY_FILE=$T/hostkey.pub REQUESTS_DIR=$T/requests INVITES_DIR=$T/invites APK_FILE=$T/test.apk \
+    RRSYNC=/bin/true SESSION=/bin/true MUSIC_DIR=$T/music HOST_KEY_FILE=$T/hostkey.pub REQUESTS_DIR=$T/requests INVITES_DIR=$T/invites APK_FILE=$T/test.apk \
     BACKUP_CMD=$T/fake-backup BACKUP_STATUS_FILE=$T/backup-status.json
 printf 'PK-fake-apk' > "$APK_FILE"
 cat > "$BACKUP_CMD" <<'BEOF'
@@ -112,7 +115,17 @@ AITOK=$(python3 -I -c "import base64,json,sys; p=sys.argv[1].split('localbeat://
 check "admin invite rejected for phone -> 400" "$(c "${J[@]}" -d '{"token":"'"$AITOK"'","wireguard_key":"'$(wgpub)'","device_kind":"phone","suggested_name":"Pixel"}' $UC/claim)" 400
 check "admin invite claimed by studio -> 200" "$(c "${J[@]}" -d '{"token":"'"$AITOK"'","wireguard_key":"'$(wgpub)'","device_kind":"studio","suggested_name":"Surface","ssh_key":"'"$SSHPUB"'"}' $UC/claim)" 200
 check "  has writer object" "$(j '"writer" in d and d["role"] == "admin"')" True
+ADEV=$(j 'd["name"]')
+check "  auto-named jim-surface" "$ADEV" "jim-surface"
+check "  writer key added" "$(grep -c "localbeat-writer:$ADEV\$" authorized_keys)" 1
 check "  ack admin invite -> 204" "$(c -X DELETE -H "Authorization: Bearer $AITOK" $UC/claim)" 204
+check "people table says it sends rips" "$(c "${A[@]}" $U/; grep -c '<span class="pill warn">admin</span>' body)" "2001"
+check "/users matches the server's users (sarah, jim)" "$(c -H "Authorization: Bearer $STOK" $UA/users; j 'd')" "200['jim', 'sarah']"
+check "page Remove takes the writer key too" "$(c "${A[@]}" -d "csrf=$tok&name=$ADEV" $U/remove)" 303
+check "  writer key gone" "$(grep -c "localbeat-writer:$ADEV\$" authorized_keys)" 0
+check "  user line gone" "$(grep -c "$ADEV" users)" 0
+check "set a device's user on the page" "$(c "${A[@]}" -d "csrf=$tok&name=sarah-pixel-9&user=sam" $U/user)" 200
+check "  users file says so" "$(grep -c '^sam: sarah-pixel-9$' users)" 1
 
 # Revoke unclaimed invite.
 check "create invite to revoke -> 201" "$(c -H "Authorization: Bearer $STOK" "${J[@]}" -d '{"user":"alex","role":"listener"}' $UA/invites)" 201

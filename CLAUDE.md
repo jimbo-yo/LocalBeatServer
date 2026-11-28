@@ -290,14 +290,25 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   Admin password (`sudo localbeat-admin set-password`, scrypt hash in
   /etc/localbeat/admin-password; HTTP Basic, wrong tries slowed 2 s).
 - Does nothing itself: runs `localbeat-people` (`add/login --json`, `list
-  --tsv`), so page and terminal agree. List of people (tunnel, last seen,
+  --json`, `users --json`), so page and terminal agree. List of people (tunnel, last seen,
   login), Add (both QR codes, labelled 1 WireGuard app / 2 camera-LocalBeat,
   shown once, plus the login as text), New login, Remove (confirm page).
   Forms need this start's token and a same-origin request (no CSRF);
   no-store, CSP, no request logging. `localbeat-admin.service` runs as root
   (WireGuard), sandboxed to /etc/wireguard and /etc/localbeat; starts once
-  the password exists. Test: `host/test-admin.sh` on the Mac (24 checks, no
-  root, scratch files)
+  the password exists. Test: `host/test-admin.sh` on the Mac (71 checks, no
+  root, scratch files; `SERVER_BIN` = the server binary)
+- **Devices in the server binary** (2026-11-28, `server/src/people/`,
+  `docs/adr/0002`): `localbeat-people` is now a wrapper for
+  **`localbeat-server people`**; same commands, output and files, plus
+  `list --json` (replaces `--tsv`), `users --json` (the server's getUsers
+  definition), `add --suggest TEXT [--phone]` (picks a free name: the
+  claim's naming moved out of the page), `add --writer-key -` (whole device
+  or nothing), and `remove` takes the writer key too (also from the
+  terminal). One users-file reader (`config::parse_users`) for server and
+  tool. System actions behind `people::system::System` (`Real`; tests a
+  stand-in). Tests `tests/people.rs`. **On the Mac: install.sh (binary)
+  first, then setup.sh, then test-admin.sh**
 
 ## Users, devices and playlists (built 2026-11-17, branch `playlists`; on the Mac since 2026-11-17)
 

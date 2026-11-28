@@ -186,7 +186,21 @@ pub fn parse_users(text: &str, origin: &str) -> std::collections::HashMap<String
     devices
 }
 
-/// Same rule as `localbeat-people`: lowercase letters, digits and -, up to 31.
+/// Every user: the owners in the users file (device → user), and each login
+/// not listed there (a device of its own). Sorted, once each. The server's
+/// `getUsers` and `localbeat-server people users` both answer with this.
+pub fn user_names<'a>(owners: &std::collections::HashMap<String, String>, logins: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut all: Vec<String> = owners.values().cloned().collect();
+    for login in logins {
+        all.push(owners.get(login).cloned().unwrap_or_else(|| login.to_string()));
+    }
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// A device or user name: lowercase letters, digits and -, up to 31
+/// (`localbeat-server people` and the server both use it).
 pub fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())

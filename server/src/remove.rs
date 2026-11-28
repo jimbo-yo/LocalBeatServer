@@ -96,26 +96,8 @@ fn has_music(dir: &Path) -> bool {
 }
 
 /// The batch's folder name: local time, "2026-11-19_101500".
-#[cfg(unix)]
 fn stamp() -> String {
-    // SAFETY: time and localtime_r only write to the tm we own.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        libc::localtime_r(&now, &mut tm);
-    }
-    format!(
-        "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
-        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec
-    )
-}
-
-/// The batch's folder name: UTC here (no local time zone without libc).
-#[cfg(not(unix))]
-fn stamp() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let iso = crate::library::iso8601(secs); // 2026-11-19T10:15:00Z
-    format!("{}_{}", &iso[..10], iso[11..19].replace(':', ""))
+    crate::clock::now().stamp()
 }
 
 /// CLI entrypoint: `localbeat-server remove <MUSIC>`.

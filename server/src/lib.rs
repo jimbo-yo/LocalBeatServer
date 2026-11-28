@@ -3,10 +3,12 @@
 //! See ../CLAUDE.md. The binary (`main.rs`) only loads the settings and serves;
 //! everything else is here so the tests can drive it.
 
+pub mod clock;
 pub mod config;
 pub mod layout;
 pub mod library;
 pub mod opus;
+pub mod people;
 pub mod playlists;
 pub mod remove;
 pub mod retag;
@@ -97,13 +99,8 @@ impl AppState {
     /// Every user: those in the users file, and logins not in it. Sorted.
     pub fn user_names(&self) -> Vec<String> {
         let users = self.users.read().unwrap().clone();
-        let mut all: Vec<String> = users.values().cloned().collect();
-        for login in self.logins.read().unwrap().iter() {
-            all.push(users.get(&login.name).cloned().unwrap_or_else(|| login.name.clone()));
-        }
-        all.sort();
-        all.dedup();
-        all
+        let logins = self.logins.read().unwrap().clone();
+        config::user_names(&users, logins.iter().map(|l| l.name.as_str()))
     }
 }
 

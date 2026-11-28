@@ -12,26 +12,20 @@ camera (LocalBeat). Login: an admin password (HTTP Basic over TLS; user name
 ignored), stored as an scrypt hash. Forms carry a per-start token and must
 come from the page itself, so another website can't act through the browser.
 
-Joining from LocalBeat Studio (no admin password; home network only, like
-the page): Studio makes its own keys and sends a request,
+Joining with an invite (LocalBeat or LocalBeat Studio; docs/onboarding.md):
+the page or an admin computer (inside the tunnel) makes an invite, which
+comes with a bootstrap tunnel; the new device claims it over that tunnel
+with its own public keys, and the claim runs one `localbeat-people add
+--suggest … --public-key …` (with `--writer-key -` for an admin computer),
+which adds the whole device or nothing. Private keys never come here.
 
-    POST /join  {"name", "role": "listener"|"admin", "computer",
-                 "wireguard_key" (public), "ssh_key" (public, admins only)}
-         -> 201 {"id", "token", "code"}
-    GET /join/ID     (Authorization: Bearer TOKEN)
-         -> {"state": "waiting" | "denied" | "approved", ...}
-    DELETE /join/ID  (same token): Studio has saved the answer
+Devices themselves (tunnel, login, user, writer key) are
+`localbeat-server people`, run as localbeat-people: this page only shows
+and asks (docs/adr/0002-device-lifecycle-in-the-server-binary.md).
 
-and shows the code. The request waits on this page with the same code;
-Approve runs localbeat-people add --public-key (a listener: tunnel + login)
-and, for an admin, localbeat-writers add as the music's owner (the key that
-sends rips). The approved answer (tunnel details, login, the writer's SSH
-details and this server's host key) waits for Studio until it is fetched
-and confirmed, or an hour. Private keys never come here. Requests live in
-REQUESTS_DIR (root, 600), waiting ones for an hour, at most 5 at a time.
-
-Standard library only. For tests: PEOPLE_CMD, WRITERS_CMD, PASSWORD_FILE,
-CERT, KEY, REQUESTS_DIR, MUSIC_DIR, HOST_KEY_FILE.
+Standard library only. For tests: PEOPLE_CMD, PASSWORD_FILE,
+CERT, KEY, INVITES_DIR, MUSIC_DIR, HOST_KEY_FILE (WRITERS_CMD and the file
+locations localbeat-people reads pass through to it).
 """
 
 import argparse
@@ -54,7 +48,6 @@ import time
 import urllib.parse
 
 PEOPLE_CMD = os.environ.get("PEOPLE_CMD", "/usr/local/sbin/localbeat-people")
-WRITERS_CMD = os.environ.get("WRITERS_CMD", "/usr/local/bin/localbeat-writers")
 PASSWORD_FILE = os.environ.get("PASSWORD_FILE", "/etc/localbeat/admin-password")
 CERT = os.environ.get("CERT", "/etc/localbeat/admin.crt")
 KEY = os.environ.get("KEY", "/etc/localbeat/admin.key")
@@ -119,10 +112,10 @@ def set_password():
 
 # ---- localbeat-people ----
 
-def people(*args):
+def people(*args, stdin=None):
     """Runs localbeat-people; (ok, stdout or the error message)."""
     try:
-        r = subprocess.run([PEOPLE_CMD, *args], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([PEOPLE_CMD, *args], input=stdin, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, str(e)
     if r.returncode != 0:
@@ -131,22 +124,24 @@ def people(*args):
 
 
 def list_people():
-    ok, out = people("list", "--tsv")
+    """The devices: dicts with name, address (None: no tunnel), last_seen_secs,
+    login, user (None), writer. (None, error) if localbeat-people failed."""
+    ok, out = people("list", "--json")
     if not ok:
         return None, out
-    rows = []
-    for line in out.splitlines():
-        parts = line.split("\t")
-        if len(parts) == 4:  # an older localbeat-people: no users yet
-            parts.append("-")
-        if len(parts) == 5:
-            rows.append(parts)
-    return rows, None
+    try:
+        return json.loads(out), None
+    except ValueError as e:
+        return None, f"localbeat-people list: {e}"
 
 
-def user_names(rows):
-    """The users devices belong to, for the "whose device?" suggestions."""
-    return sorted({r[4] for r in rows or [] if r[4] != "-"})
+def all_users():
+    """Every user, as the music server counts them (getUsers)."""
+    ok, out = people("users", "--json")
+    try:
+        return json.loads(out) if ok else []
+    except ValueError:
+        return []
 
 
 def music_owner():
@@ -155,26 +150,6 @@ def music_owner():
     st = os.stat(MUSIC_DIR)
     pw = pwd.getpwuid(st.st_uid)
     return pw.pw_name, st.st_uid, pw.pw_gid
-
-
-def writers(*args, stdin=None):
-    """Runs localbeat-writers as the music's owner (it refuses root)."""
-    cmd = [WRITERS_CMD, *args]
-    if os.geteuid() == 0:
-        _, uid, gid = music_owner()
-        cmd = ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--reset-env", *cmd]
-    try:
-        r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return False, str(e)
-    if r.returncode != 0:
-        return False, (r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}").removeprefix("localbeat-writers: ")
-    return True, r.stdout
-
-
-def writer_names():
-    ok, out = writers("list")
-    return {line.split("\t")[0] for line in out.splitlines() if line.strip()} if ok else set()
 
 
 def token_hash(token):
@@ -329,30 +304,6 @@ def create_invite_record(user, role):
         return 201, invite_summary(inv)
 
 
-def slugify_device(raw, fallback):
-    s = re.sub(r"[^a-z0-9]+", "-", (raw or "").lower()).strip("-")[:31]
-    if not s or not s[0].isalnum():
-        return fallback
-    return s
-
-
-def pick_unique_device_name(suggested, user, device_kind):
-    fallback = "phone" if device_kind == "phone" else "computer"
-    base = slugify_device(suggested, fallback)
-    if user and not base.startswith(user + "-") and base != user:
-        base = f"{user}-{base}"[:31].rstrip("-")
-    rows, _ = list_people()
-    taken = {r[0] for r in (rows or [])}
-    if base not in taken:
-        return base
-    for n in range(2, 1000):
-        suffix = f"-{n}"
-        cand = base[: 31 - len(suffix)].rstrip("-") + suffix
-        if cand not in taken:
-            return cand
-    return f"{fallback}-{secrets.token_hex(3)}"
-
-
 def find_invite_by_token(token):
     if not isinstance(token, str) or not token:
         return None
@@ -388,17 +339,27 @@ def claim_invite_record(body, client_ip):
         if role == "admin" and (kind != "studio" or not SSH_KEY.match(ssh)):
             return 400, {"error": "This invite is for an admin computer (LocalBeat Studio)."}
         user = inv.get("user", "")
-        name = pick_unique_device_name(suggested, user, kind)
+        hk = ""
+        if role == "admin":
+            hk = host_key_line()
+            if not hk:
+                return 500, {"error": f"no SSH host key in {HOST_KEY_FILE}"}
         lan_ep = lan_wg_endpoint()
-        add_args = ["add", name, "--public-key", wg, "--json"]
+        add_args = ["add", "--suggest", suggested, "--public-key", wg, "--json"]
+        if kind == "phone":
+            add_args.append("--phone")
         if user:
             add_args += ["--user", user]
         if lan_ep:
             add_args += ["--lan-endpoint", lan_ep]
-        ok, out = people(*add_args)
+        if role == "admin":
+            add_args += ["--writer-key", "-"]
+        # One call: the whole device (tunnel, login, user, writer key) or nothing.
+        ok, out = people(*add_args, stdin=ssh + "\n" if role == "admin" else None)
         if not ok:
             return 500, {"error": f"couldn't add device: {out}"}
         d = json.loads(out)
+        name = d["name"]
         tun = d.get("tunnel") or {}
         result = {
             "name": name,
@@ -415,14 +376,6 @@ def claim_invite_record(body, client_ip):
             "music": {"server": d["server"], "login": name, "secret": d["secret"]},
         }
         if role == "admin":
-            ok, wout = writers("add", name, stdin=ssh + "\n")
-            hk = host_key_line()
-            if ok and not hk:
-                writers("remove", name)
-                ok, wout = False, f"no SSH host key in {HOST_KEY_FILE}"
-            if not ok:
-                people("remove", name)
-                return 500, {"error": f"couldn't add writer key: {wout}"}
             result["writer"] = {"host": LISTEN_HOST, "user": music_owner()[0], "known_hosts": hk}
         inv.update(state="claimed", claimed_at=time.time(), claimed_wg_key=wg, result=result)
         save_invite(inv)
@@ -445,11 +398,7 @@ def is_admin_tunnel_ip(client_ip):
     if client_ip == "127.0.0.1":
         return True
     rows, _ = list_people()
-    admins = writer_names()
-    for name, ip, *_ in (rows or []):
-        if ip == client_ip and name in admins:
-            return True
-    return False
+    return any(r["address"] == client_ip and r["writer"] for r in rows or [])
 
 
 def check_admin_session(auth_header):
@@ -471,7 +420,7 @@ def qr_svg(text):
 
 
 def ago(secs):
-    if secs == "-":
+    if secs is None:
         return "never connected"
     s = int(secs)
     if s < 120:
@@ -861,18 +810,18 @@ def people_card(rows, err, users):
         return panel("people", "Devices", f'<p class="error">Could not list people: {html.escape(err)}</p>')
     if not rows:
         return panel("people", "Devices", '<div class="empty">No one yet.</div>', raw=True)
-    sends = writer_names()
     trs = []
-    for name, ip, secs, login, user in rows:
-        if ip == "-":
+    for r in rows:
+        name, ip, secs, user = r["name"], r["address"], r["last_seen_secs"], r["user"] or ""
+        if ip is None:
             tunnel = '<span class="tunnel"><span class="dot"></span><span class="muted">home only (no tunnel)</span></span>'
         else:
-            on = secs != "-" and secs.isdigit() and int(secs) < 120
+            on = secs is not None and secs < 120
             tunnel = (f'<span class="tunnel"><span class="dot{" on" if on else ""}"></span><code>{html.escape(ip)}</code>'
                       f'<span class="muted small">{ago(secs)}</span></span>')
-        login_txt = '<span class="pill ok">login</span>' if login == "yes" else '<span class="pill bad">no login</span>'
-        role = '<span class="pill warn">admin</span>' if name in sends else '<span class="muted">&mdash;</span>'
-        owner = form("/user", "Set", name, "sm", user_input("" if user == "-" else user, "a user, e.g. jim"))
+        login_txt = '<span class="pill ok">login</span>' if r["login"] else '<span class="pill bad">no login</span>'
+        role = '<span class="pill warn">admin</span>' if r["writer"] else '<span class="muted">&mdash;</span>'
+        owner = form("/user", "Set", name, "sm", user_input(user, "a user, e.g. jim"))
         actions = (form("/login", "New login", name, "sm")
                    + f'<form class="inline" method="get" action="/remove"><input type="hidden" name="name" value="{html.escape(name)}"><button class="danger sm">Remove</button></form>')
         trs.append(f'<tr><td class="name" data-label="Device"><b>{html.escape(name)}</b></td><td data-label="User">{owner}</td>'
@@ -897,7 +846,7 @@ def home_page(error=None, notice=None):
         parts.append(f'<p class="flash bad" role="alert">{html.escape(error)}</p>')
     if notice:
         parts.append(f'<p class="flash ok" role="status">{html.escape(notice)}</p>')
-    users = user_names(rows)
+    users = all_users()
     parts.append(people_card(rows, err, users))
     parts.append('<div class="grid"><div class="stack">' + invites_card(users) + add_card() + '</div>'
                  '<div class="stack">' + app_download_card() + backup_card() + '</div></div>')
@@ -1114,17 +1063,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             log(f"new login for {name} (from {who})")
             self.send(200, result_page(json.loads(out), with_wireguard=False))
         elif path == "/remove":
+            # Tunnel, login, user and writer key: all of it, or (writer key
+            # refused) none of it.
             ok, out = people("remove", name)
             if not ok:
                 log(f"remove {name} failed: {out}")
                 self.send(400, home_page(error=out))
                 return
-            if name in writer_names():
-                ok, out = writers("remove", name)
-                if not ok:
-                    log(f"remove writer {name} failed: {out}")
-                    self.send(400, home_page(error=f"{name} removed, but their key that sends rips is still there: {out}"))
-                    return
             log(f"removed {name} (from {who})")
             self.send(303, "", headers=[("Location", "/?removed")])
         elif path == "/user":
@@ -1252,8 +1197,7 @@ class TunnelAdminHandler(JsonApiBase):
             with INVITE_LOCK:
                 self.send_json(200, [invite_summary(i) for i in all_invites()])
         elif path == "/users":
-            rows, _ = list_people()
-            self.send_json(200, user_names(rows))
+            self.send_json(200, all_users())
         else:
             self.send_json(404, {"error": "not found"})
 

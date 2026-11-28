@@ -30,3 +30,32 @@ A song file the server serves and can retag (FLAC, Opus, Ogg, M4A, MP3).
 
 **Music file**:
 Any song file, playable or not (also DRM-protected M4P, WAV, AIFF); it can be removed, and a folder holding one still counts as holding music.
+
+## People and devices
+
+**Device**:
+One phone or computer that uses the server; it has a name, and may have a tunnel, a login and a writer key.
+_Avoid_: person, peer, client (for the device as a whole)
+
+**User**:
+Whoever devices belong to: everyone named as an owner in the users file, and every device not listed there, which is a user of its own. Playlists belong to users.
+_Avoid_: person, account
+
+**Login**:
+A device's random secret for LocalBeat (Subsonic token auth); a new login replaces the old one.
+_Avoid_: password, token
+
+**Tunnel**:
+A device's WireGuard peer: its own key and address on 10.8.0.0/24.
+_Avoid_: VPN, peer (alone)
+
+**Writer key**:
+An admin computer's SSH key that may only push rips into the music folder, take songs out of it, and retag.
+_Avoid_: deploy key
+
+**Invite**:
+A single-use offer to join, made on the admin page for a user and a role (listener or admin), claimed by the new device.
+_Avoid_: join request
+
+**Bootstrap tunnel**:
+A short-lived WireGuard peer, outside the devices' network, that a new device uses only to claim its invite.

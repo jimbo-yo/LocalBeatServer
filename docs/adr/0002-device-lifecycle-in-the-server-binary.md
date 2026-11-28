@@ -1,0 +1,3 @@
+# The device lifecycle is a localbeat-server command
+
+Adding, removing and listing devices (tunnel, login, user, writer key) is `localbeat-server people …`, with `/usr/local/sbin/localbeat-people` a wrapper for it, rather than a bash script or a Python module for the admin page. The server reads the users file and the people folder, and the tool writes them; in one binary they share one users-file reader and one device-name rule, which had drifted apart across Rust, awk and Python. A Python module would have let the admin page call it in-process, but the server would still have needed its own reader. `wg`, `qrencode`, `systemctl` and `localbeat-writers` are still run as programs, behind one seam the tests replace.
