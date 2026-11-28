@@ -172,7 +172,12 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   folder, FLAC / Miscellaneous / Removed, playable vs music files, song paths
   always `/`, song ids; see `GLOSSARY.md`, `docs/adr/0001`), `remove.rs`
   (`localbeat-server remove MUSIC`), `library.rs` (scan with lofty, album grouping,
-  covers, rescans reuse unchanged files), `opus.rs` (FLAC→Opus like
+  covers, rescans reuse unchanged files), **`stamp.rs`** (the version stamp:
+  size, modified time and ctime to the nanosecond; decides rereading and the
+  Opus copy's name; retag keeps the modified second but moves it 1 ms, so
+  Windows, with no ctime, sees retags too; the one-time rename of copies with
+  the old whole-second names in `Converter::prune` goes once the Mac has
+  run it), `opus.rs` (FLAC→Opus like
   flac2phone.sh; background conversion, on-demand jobs streamed while
   converting), `subsonic.rs` (auth, JSON responses like Navidrome's: ping,
   getLicense, getOpenSubsonicExtensions, getMusicFolders, getAlbumList2,

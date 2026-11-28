@@ -185,3 +185,29 @@ fn same_song_path_in_both_library_folders() {
     assert_ne!(other.id, plain);
     assert_eq!(other.id, localbeat_server::layout::song_id(LibraryFolder::Miscellaneous, path, true));
 }
+
+/// Two retags in the same second that keep the size (genres from Studio, then
+/// moods): each changes the stamp, so the song is reread and its Opus copy
+/// gets a new name; "Recently added" stays.
+#[test]
+fn retags_in_the_same_second_are_seen() {
+    let root = common::scratch("stamp-lib");
+    let dir = root.join("FLAC/Artist/Album");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("01. Artist - Song.flac");
+    std::fs::copy(common::fixtures().join("FLAC/Loose Song.flac"), &path).unwrap();
+    let layout = Layout::new(&root);
+    let song = |c: &Catalogue| c.songs.values().next().unwrap().clone();
+    let first = scan(&layout, None);
+    localbeat_server::retag::write_tags(&path, Some(&["Rock".to_string()]), None, None).unwrap();
+    let second = scan(&layout, Some(&first));
+    localbeat_server::retag::write_tags(&path, Some(&["Jazz".to_string()]), None, None).unwrap();
+    let third = scan(&layout, Some(&second));
+    let (a, b, c) = (song(&first), song(&second), song(&third));
+    assert_eq!(b.size, c.size, "same size: only the stamp's times tell them apart");
+    assert_eq!(c.genres, ["Jazz"], "reread after the second retag");
+    assert!(second.differs_from(&first) && third.differs_from(&second));
+    assert!(!third.differs_from(&scan(&layout, Some(&third))), "nothing moved: no change");
+    assert_ne!(b.stamp.cache_key(), c.stamp.cache_key(), "a new Opus copy name");
+    assert_eq!((a.modified, b.modified), (c.modified, c.modified), "\"Recently added\" kept");
+}

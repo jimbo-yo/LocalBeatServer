@@ -10,9 +10,9 @@ use lofty::picture::PictureType;
 use md5::{Digest, Md5};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 use crate::layout::{self, Layout, LibraryFolder};
+use crate::stamp::Stamp;
 
 #[derive(Debug, Clone)]
 pub struct Song {
@@ -25,11 +25,10 @@ pub struct Song {
     pub rel: String,
     pub suffix: String,
     pub size: u64,
-    /// Seconds since 1970.
+    /// Modified time, seconds since 1970: "Recently added".
     pub modified: u64,
-    /// Inode change time (Unix): detects in-place tag edits that preserve `modified`.
-    pub ctime: i64,
-    pub ctime_nsec: i64,
+    /// Whether the file changed: see [`Stamp`].
+    pub stamp: Stamp,
     pub duration_secs: u64,
     pub bitrate_kbps: u32,
     pub title: String,
@@ -122,19 +121,16 @@ pub fn short_hash(s: &str) -> String {
     hex::encode(&Md5::digest(s.as_bytes())[..8])
 }
 
-#[cfg(unix)]
-fn file_ctime(meta: &std::fs::Metadata) -> (i64, i64) {
-    use std::os::unix::fs::MetadataExt;
-    (meta.ctime(), meta.ctime_nsec())
+impl Catalogue {
+    /// Whether a song came, went or changed (its stamp) since [`old`].
+    pub fn differs_from(&self, old: &Catalogue) -> bool {
+        self.songs.len() != old.songs.len()
+            || self.songs.values().any(|s| old.songs.get(&s.id).is_none_or(|o| o.path != s.path || o.stamp != s.stamp))
+    }
 }
 
-#[cfg(not(unix))]
-fn file_ctime(_meta: &std::fs::Metadata) -> (i64, i64) {
-    (0, 0)
-}
-
-/// Scans the library folders. Songs unchanged since [previous] (same path, size,
-/// modified time and ctime) are reused, so a rescan only reads new or changed files.
+/// Scans the library folders. Songs unchanged since [previous] (same path and
+/// stamp) are reused, so a rescan only reads new or changed files.
 pub fn scan(layout: &Layout, previous: Option<&Catalogue>) -> Catalogue {
     let known: HashMap<&Path, &Song> = previous
         .map(|c| c.songs.values().map(|s| (s.path.as_path(), s)).collect())
@@ -160,16 +156,15 @@ pub fn scan(layout: &Layout, previous: Option<&Catalogue>) -> Catalogue {
             }
             let suffix = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
             let Ok(meta) = entry.metadata() else { continue };
-            let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-            let (ctime, ctime_nsec) = file_ctime(&meta);
+            let stamp = Stamp::of(&meta);
             if let Some(old) = known.get(path) {
-                if old.size == meta.len() && old.modified == modified && old.ctime == ctime && old.ctime_nsec == ctime_nsec {
+                if old.stamp == stamp {
                     songs.push((*old).clone());
                     continue;
                 }
             }
             let Some(rel) = layout.song_path(folder, path) else { continue };
-            match read_song(path, folder, &rel, &suffix, meta.len(), modified, ctime, ctime_nsec) {
+            match read_song(path, folder, &rel, &suffix, stamp) {
                 Ok(s) => songs.push(s),
                 Err(e) => tracing::warn!("can't read {}: {e}", path.display()),
             }
@@ -184,7 +179,7 @@ pub fn scan(layout: &Layout, previous: Option<&Catalogue>) -> Catalogue {
     build(songs, &covers)
 }
 
-fn read_song(path: &Path, folder: LibraryFolder, rel: &str, suffix: &str, size: u64, modified: u64, ctime: i64, ctime_nsec: i64) -> anyhow::Result<Song> {
+fn read_song(path: &Path, folder: LibraryFolder, rel: &str, suffix: &str, stamp: Stamp) -> anyhow::Result<Song> {
     // A damaged tag (an ID3 year "19__" in one old MP3) makes the normal read
     // refuse the whole file; read it again skipping what can't be read, rather
     // than leave the song out. Nothing is guessed: broken items are dropped.
@@ -224,10 +219,9 @@ fn read_song(path: &Path, folder: LibraryFolder, rel: &str, suffix: &str, size: 
         folder,
         rel: rel.to_string(),
         suffix: suffix.to_string(),
-        size,
-        modified,
-        ctime,
-        ctime_nsec,
+        size: stamp.size(),
+        modified: stamp.modified_secs(),
+        stamp,
         duration_secs: props.duration().as_secs(),
         bitrate_kbps: props.audio_bitrate().unwrap_or(0),
         title,

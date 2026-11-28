@@ -13,6 +13,7 @@ pub mod people;
 pub mod playlists;
 pub mod remove;
 pub mod retag;
+pub mod stamp;
 pub mod status;
 pub mod subsonic;
 
@@ -189,15 +190,7 @@ async fn scan_once(state: &Arc<AppState>, full: bool) {
     let previous = state.catalogue.read().unwrap().clone();
     let layout = state.layout.clone();
     let Ok(cat) = tokio::task::spawn_blocking(move || library::scan(&layout, if full { None } else { Some(&previous) })).await else { return };
-    let changed = full || {
-        let old = state.catalogue.read().unwrap();
-        old.songs.len() != cat.songs.len()
-            || cat.songs.values().any(|s| {
-                old.songs
-                    .get(&s.id)
-                    .is_none_or(|o| o.modified != s.modified || o.size != s.size || o.ctime != s.ctime || o.ctime_nsec != s.ctime_nsec)
-            })
-    };
+    let changed = full || cat.differs_from(&state.catalogue.read().unwrap());
     let cat = Arc::new(cat);
     *state.catalogue.write().unwrap() = cat.clone();
     if !changed {

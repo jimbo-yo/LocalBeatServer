@@ -149,3 +149,22 @@ async fn background_conversion_and_pruning() {
     let left = std::fs::read_dir(&opus_dir).unwrap().count();
     assert_eq!(left, flacs.len() - 4 - 1, "4 deleted, 1 re-ripped (its new copy is converting)");
 }
+
+/// Opus copies named before the stamp kept nanoseconds are renamed, not
+/// converted again (the one-time rename in prune).
+#[tokio::test]
+async fn copies_with_the_old_name_are_renamed() {
+    let root = common::scratch("conv-legacy-lib");
+    common::make_fixtures(&root);
+    let s = common::server_over(&root, "conv-legacy");
+    let cat = s.state.catalogue.read().unwrap().clone();
+    let song = cat.songs.values().find(|x| x.title == "Jóga").unwrap();
+    let new = s.state.converter.path_for(song);
+    let old = new.with_file_name(format!("{}-{}.opus", song.id, song.stamp.legacy_cache_key()));
+    assert_ne!(old, new);
+    std::fs::write(&old, b"an earlier conversion").unwrap();
+    s.state.converter.prune(&cat);
+    assert!(!old.exists(), "old name gone");
+    assert_eq!(std::fs::read(&new).unwrap(), b"an earlier conversion", "the same copy, under the new name");
+    assert!(matches!(s.state.converter.get(song), Opus::Ready(_)), "nothing to convert");
+}
