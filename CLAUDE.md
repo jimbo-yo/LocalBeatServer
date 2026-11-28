@@ -465,6 +465,21 @@ run setup.sh, run test-admin.sh.
     to the Mac Mini (`podman save ... | ssh <mac> sudo podman load`), test dev
     on `:4534`, then cut prod over and add GitHub Actions CI/CD (`ghcr.io`).
 
+## Copying from a Windows checkout (2026-11-28)
+
+- On Windows, git (`core.autocrlf=true`) checks text files out with CRLF
+  line endings (seen in `host/setup.sh`, `localbeat-backup`, `macfan`,
+  `test-backup.sh`, `server/dist/install.sh`); the committed files are LF.
+  Copied as they are to the Mac, or run in WSL, scripts fail with `env:
+  'bash\r': No such file or directory`. It happened 2026-11-28 staging an
+  install from the Windows checkout (install.sh stopped before changing
+  anything).
+- So stage from git, not the working copy: commit first, then `git show
+  HEAD:host/setup.sh | ssh … 'cat > ~/localbeat/setup.sh'` (or copy from a
+  WSL clone). Before running anything staged, check on the Mac: `grep -lc
+  $'\r' FILES` must list nothing (`file` would say "with CRLF line
+  terminators"). Built binaries are not affected.
+
 ## Installing and onboarding (decided 2026-11-09)
 
 **Runs as a normal background program, no containers** (user: "the less the
