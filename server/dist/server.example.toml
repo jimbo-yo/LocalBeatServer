@@ -8,9 +8,11 @@
 # one. On the laptop: loopback (the phone reaches it through adb reverse).
 listen = "127.0.0.1:4534"
 
-# Music folders, read only. On the server: /srv/music. Folders under /home
-# need install.sh --allow-read DIR (the service can't see home folders).
-libraries = ["/srv/music/FLAC", "/srv/music/Miscellaneous"]
+# The music folder, read only: it holds FLAC, Miscellaneous and Removed
+# (server/src/layout.rs). Folders under /home need install.sh --allow-read DIR
+# (the service can't see home folders). The old setting
+# libraries = ["/srv/music/FLAC", "/srv/music/Miscellaneous"] still works.
+music = "/srv/music"
 
 # Converted Opus copies: the service's own cache directory. Disposable.
 cache = "/var/cache/localbeat"

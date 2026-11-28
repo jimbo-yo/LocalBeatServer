@@ -1,4 +1,4 @@
-//! In-place tag and cover art updates for `localbeat-server retag <LIBRARY>`
+//! In-place tag and cover art updates for `localbeat-server retag <MUSIC>`
 //! (called by `localbeat-writer-session` on `localbeat-retag` from LocalBeat Studio).
 //!
 //! Reads JSON lines on stdin:
@@ -28,11 +28,10 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use crate::layout::{self, Layout};
 
 pub const AI_ENRICHED_KEY: &str = "LOCALBEAT_AI_ENRICHED";
 
-const FOLDERS: &[&str] = &["FLAC", "Miscellaneous"];
-const AUDIO_EXTS: &[&str] = &["flac", "mp3", "m4a", "ogg", "oga", "opus"];
 const MAX_COVER_BYTES: usize = 15 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -82,41 +81,6 @@ fn split_multi(raw: impl IntoIterator<Item = String>) -> Vec<String> {
             if !p.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(p)) {
                 out.push(p.to_string());
             }
-        }
-    }
-    out
-}
-
-/// Validates a library-relative audio path (same rules as `localbeat-remove`).
-pub fn valid_rel(rel: &str) -> bool {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains("//") {
-        return false;
-    }
-    let wrapped = format!("/{rel}/");
-    if wrapped.contains("/../") || wrapped.contains("/./") {
-        return false;
-    }
-    Path::new(rel)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| AUDIO_EXTS.iter().any(|a| ext.eq_ignore_ascii_case(a)))
-}
-
-/// Resolves `rel` under `library/FLAC` and/or `library/Miscellaneous`, refusing
-/// symlinks or anything that resolves outside the library folder.
-fn resolve_targets(library: &Path, rel: &str) -> Vec<(&'static str, PathBuf)> {
-    let mut out = Vec::new();
-    for &folder in FOLDERS {
-        let root = library.join(folder);
-        let Ok(canon_root) = std::fs::canonicalize(&root) else { continue };
-        let candidate = root.join(rel);
-        let Ok(meta) = std::fs::symlink_metadata(&candidate) else { continue };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let Ok(canon_file) = std::fs::canonicalize(&candidate) else { continue };
-        if canon_file == canon_root.join(rel) {
-            out.push((folder, canon_file));
         }
     }
     out
@@ -540,9 +504,9 @@ fn save_id3_mp3(id3: &Id3v2Tag, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Processes JSONL requests from `reader` against `library` and writes status
-/// lines to `writer`.
-pub fn process_stream(library: &Path, reader: impl BufRead, mut writer: impl Write) -> Result<()> {
+/// Processes JSONL requests from `reader` against the library and writes status
+/// lines to `writer`. Only playable files are retagged.
+pub fn process_stream(layout: &Layout, reader: impl BufRead, mut writer: impl Write) -> Result<()> {
     for line in reader.lines() {
         let line = line?;
         let trimmed = line.trim();
@@ -578,11 +542,11 @@ pub fn process_stream(library: &Path, reader: impl BufRead, mut writer: impl Wri
         let mut cover_dirs_done: HashSet<PathBuf> = HashSet::new();
         for rel in paths {
             let rel = rel.trim_end_matches('\r');
-            if !valid_rel(rel) {
+            if !layout::valid_song_path(rel) || !layout::is_playable(rel) {
                 writeln!(writer, "refused {rel}")?;
                 continue;
             }
-            let targets = resolve_targets(library, rel);
+            let targets = layout.find(rel);
             if targets.is_empty() {
                 writeln!(writer, "missing {rel}")?;
                 continue;
@@ -608,34 +572,19 @@ pub fn process_stream(library: &Path, reader: impl BufRead, mut writer: impl Wri
     Ok(())
 }
 
-/// CLI entrypoint: `localbeat-server retag <LIBRARY>`.
+/// CLI entrypoint: `localbeat-server retag <MUSIC>`.
 pub fn cli(args: &[String]) -> Result<()> {
     let Some(lib) = args.first() else {
-        bail!("usage: localbeat-server retag <LIBRARY>");
+        bail!("usage: localbeat-server retag <MUSIC>");
     };
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    process_stream(Path::new(lib), stdin.lock(), stdout.lock())
+    process_stream(&Layout::new(lib), stdin.lock(), stdout.lock())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn valid_rel_checks() {
-        assert!(valid_rel("Artist/Album/01. Song.flac"));
-        assert!(valid_rel("Artist/Album/01. Song.MP3"));
-        assert!(valid_rel("Artist/Album/01. Song.m4a"));
-        assert!(!valid_rel(""));
-        assert!(!valid_rel("/etc/passwd.flac"));
-        assert!(!valid_rel("../secret.flac"));
-        assert!(!valid_rel("Artist/../secret.flac"));
-        assert!(!valid_rel("Artist/./Song.flac"));
-        assert!(!valid_rel("Artist//Song.flac"));
-        assert!(!valid_rel("Artist/Album/cover.jpg"));
-        assert!(!valid_rel("Artist\\Album\\01.flac"));
-    }
 
     #[test]
     fn base64_and_mime_detection() {
@@ -697,7 +646,7 @@ mod tests {
             "{\"path\":\"Artist/Album/01. Missing.flac\",\"genres\":[\"Rock\"]}\n",
         );
         let mut out = Vec::new();
-        process_stream(dir.path(), input.as_bytes(), &mut out).unwrap();
+        process_stream(&Layout::new(dir.path()), input.as_bytes(), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(

@@ -3,11 +3,15 @@
 //! See ../CLAUDE.md. The binary (`main.rs`) only loads the settings and serves;
 //! everything else is here so the tests can drive it.
 
+pub mod clock;
 pub mod config;
 pub mod fmp4;
+pub mod layout;
 pub mod library;
 pub mod opus;
+pub mod people;
 pub mod playlists;
+pub mod remove;
 pub mod retag;
 pub mod status;
 pub mod subsonic;
@@ -22,6 +26,8 @@ use std::sync::{Arc, RwLock};
 
 pub struct AppState {
     pub config: config::Config,
+    /// The music folder and its library folders.
+    pub layout: layout::Layout,
     /// Who can log in; replaced by [AppState::reload_logins].
     pub logins: RwLock<Arc<Vec<config::User>>>,
     /// Device (login) → user, from the users file; reloaded with the logins.
@@ -46,12 +52,14 @@ pub struct AppState {
 impl AppState {
     /// An empty catalogue until the first [rescan].
     pub fn new(config: config::Config) -> Result<Arc<AppState>> {
+        let layout = config.layout()?;
         let converter = Arc::new(opus::Converter::new(&config.cache, config.workers())?);
         let logins = config.logins();
         tracing::info!("logins: {}", names(&logins));
         let users = config.users();
         let playlists = playlists::Store::open(config.playlists.as_deref())?;
         Ok(Arc::new(AppState {
+            layout,
             logins: RwLock::new(Arc::new(logins)),
             users: RwLock::new(Arc::new(users)),
             playlists,
@@ -92,13 +100,8 @@ impl AppState {
     /// Every user: those in the users file, and logins not in it. Sorted.
     pub fn user_names(&self) -> Vec<String> {
         let users = self.users.read().unwrap().clone();
-        let mut all: Vec<String> = users.values().cloned().collect();
-        for login in self.logins.read().unwrap().iter() {
-            all.push(users.get(&login.name).cloned().unwrap_or_else(|| login.name.clone()));
-        }
-        all.sort();
-        all.dedup();
-        all
+        let logins = self.logins.read().unwrap().clone();
+        config::user_names(&users, logins.iter().map(|l| l.name.as_str()))
     }
 }
 
@@ -147,7 +150,7 @@ async fn log_request(req: axum::extract::Request, next: axum::middleware::Next) 
     response
 }
 
-/// Scans the libraries (reusing unchanged songs unless [full] is true) and,
+/// Scans the library folders (reusing unchanged songs unless [full] is true) and,
 /// if anything changed, drops stale Opus copies and converts what's new in the
 /// background. One scan at a time: asked for while one runs, another follows it.
 pub async fn rescan(state: &Arc<AppState>) {
@@ -184,8 +187,8 @@ pub async fn rescan_with(state: &Arc<AppState>, full: bool) {
 async fn scan_once(state: &Arc<AppState>, full: bool) {
     let started = std::time::Instant::now();
     let previous = state.catalogue.read().unwrap().clone();
-    let libraries = state.config.libraries.clone();
-    let Ok(cat) = tokio::task::spawn_blocking(move || library::scan(&libraries, if full { None } else { Some(&previous) })).await else { return };
+    let layout = state.layout.clone();
+    let Ok(cat) = tokio::task::spawn_blocking(move || library::scan(&layout, if full { None } else { Some(&previous) })).await else { return };
     let changed = full || {
         let old = state.catalogue.read().unwrap();
         old.songs.len() != cat.songs.len()

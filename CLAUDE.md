@@ -166,7 +166,12 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   keeps 4533), same `dev` login as `dev/navidrome`, `workers = 1` (the first
   start converts the whole library in the background). Phone:
   `adb reverse tcp:4534 tcp:4534`, LocalBeat address `http://127.0.0.1:4534`
-- Code: `config.rs` (TOML), `library.rs` (scan with lofty, album grouping,
+- Code: `config.rs` (TOML; `music = "/srv/music"`, the old `libraries =
+  [".../FLAC", ".../Miscellaneous"]` still read when it names one music
+  folder), **`layout.rs`** (the library on disk, the one place for it: music
+  folder, FLAC / Miscellaneous / Removed, playable vs music files, song paths
+  always `/`, song ids; see `GLOSSARY.md`, `docs/adr/0001`), `remove.rs`
+  (`localbeat-server remove MUSIC`), `library.rs` (scan with lofty, album grouping,
   covers, rescans reuse unchanged files), `opus.rs` (FLAC→Opus like
   flac2phone.sh; background conversion, on-demand jobs streamed while
   converting), `subsonic.rs` (auth, JSON responses like Navidrome's: ping,
@@ -278,9 +283,15 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   Miscellaneous moves to **`/srv/music/Removed/<date-time>/<FLAC|Miscellaneous>/<path>`**
   (outside the libraries, so never scanned); an album folder left with no
   music goes along (cover, log), an emptied artist folder is removed.
-  Refused: `..`, `.`, absolute, non-music files; symlinks not followed.
+  Refused: `..`, `.`, absolute, `\`, non-music files; symlinks not followed.
   Undo = move back + scan. `localbeat-writers upgrade` rewrites older
-  rrsync lines (setup.sh runs it). Tests in `host/test-writers.sh` (39)
+  rrsync lines (setup.sh runs it). Since 2026-11-28 the removing is done by
+  **`localbeat-server remove /srv/music`** (`src/remove.rs`, tests
+  `tests/remove.rs`); the session script only hands each command on.
+  **Installing that on the Mac: the new binary first (`install.sh`), then
+  `setup.sh`** (the new session script calls `localbeat-server remove`).
+  Tests in `host/test-writers.sh` (29: the keys and which program each
+  command reaches)
 
 - **`host/localbeat-writers add NAME [KEY.pub]`** (also `remove`, `list`),
   run as the music owner **without sudo** (installed to /usr/local/bin by
@@ -320,14 +331,25 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   Admin password (`sudo localbeat-admin set-password`, scrypt hash in
   /etc/localbeat/admin-password; HTTP Basic, wrong tries slowed 2 s).
 - Does nothing itself: runs `localbeat-people` (`add/login --json`, `list
-  --tsv`), so page and terminal agree. List of people (tunnel, last seen,
+  --json`, `users --json`), so page and terminal agree. List of people (tunnel, last seen,
   login), Add (both QR codes, labelled 1 WireGuard app / 2 camera-LocalBeat,
   shown once, plus the login as text), New login, Remove (confirm page).
   Forms need this start's token and a same-origin request (no CSRF);
   no-store, CSP, no request logging. `localbeat-admin.service` runs as root
   (WireGuard), sandboxed to /etc/wireguard and /etc/localbeat; starts once
-  the password exists. Test: `host/test-admin.sh` on the Mac (24 checks, no
-  root, scratch files)
+  the password exists. Test: `host/test-admin.sh` on the Mac (71 checks, no
+  root, scratch files; `SERVER_BIN` = the server binary)
+- **Devices in the server binary** (2026-11-28, `server/src/people/`,
+  `docs/adr/0002`): `localbeat-people` is now a wrapper for
+  **`localbeat-server people`**; same commands, output and files, plus
+  `list --json` (replaces `--tsv`), `users --json` (the server's getUsers
+  definition), `add --suggest TEXT [--phone]` (picks a free name: the
+  claim's naming moved out of the page), `add --writer-key -` (whole device
+  or nothing), and `remove` takes the writer key too (also from the
+  terminal). One users-file reader (`config::parse_users`) for server and
+  tool. System actions behind `people::system::System` (`Real`; tests a
+  stand-in). Tests `tests/people.rs`. **On the Mac: install.sh (binary)
+  first, then setup.sh, then test-admin.sh**
 
 ## Users, devices and playlists (built 2026-11-17, branch `playlists`; on the Mac since 2026-11-17)
 
@@ -442,6 +464,21 @@ run setup.sh, run test-admin.sh.
   - Next: rebuild image (picking up `SIGTERM` shutdown, e.g. on Windows), ship
     to the Mac Mini (`podman save ... | ssh <mac> sudo podman load`), test dev
     on `:4534`, then cut prod over and add GitHub Actions CI/CD (`ghcr.io`).
+
+## Copying from a Windows checkout (2026-11-28)
+
+- On Windows, git (`core.autocrlf=true`) checks text files out with CRLF
+  line endings (seen in `host/setup.sh`, `localbeat-backup`, `macfan`,
+  `test-backup.sh`, `server/dist/install.sh`); the committed files are LF.
+  Copied as they are to the Mac, or run in WSL, scripts fail with `env:
+  'bash\r': No such file or directory`. It happened 2026-11-28 staging an
+  install from the Windows checkout (install.sh stopped before changing
+  anything).
+- So stage from git, not the working copy: commit first, then `git show
+  HEAD:host/setup.sh | ssh … 'cat > ~/localbeat/setup.sh'` (or copy from a
+  WSL clone). Before running anything staged, check on the Mac: `grep -lc
+  $'\r' FILES` must list nothing (`file` would say "with CRLF line
+  terminators"). Built binaries are not affected.
 
 ## Installing and onboarding (decided 2026-11-09)
 

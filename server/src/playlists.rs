@@ -8,7 +8,8 @@
 //! else artist + title. Entries not found stay in the file (the album may
 //! come back) and are left out of replies.
 
-use crate::library::{Catalogue, Song, fold, short_hash};
+use crate::layout::{LibraryFolder, song_id};
+use crate::library::{Catalogue, Song, fold};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
@@ -101,7 +102,9 @@ impl<'a> Lookup<'a> {
 
     /// The entry's song: by path, else by recording, else by artist + title.
     pub fn find(&self, e: &Entry) -> Option<&'a Song> {
-        if let Some(s) = self.cat.songs.get(&format!("s{}", short_hash(&e.path))) {
+        // The plain id: the FLAC song at that path, or the Miscellaneous one
+        // when FLAC has none.
+        if let Some(s) = self.cat.songs.get(&song_id(LibraryFolder::Flac, &e.path, false)) {
             return Some(s);
         }
         let candidates = (!e.recording.is_empty())

@@ -2,12 +2,12 @@
 
 mod common;
 
-use localbeat_server::library::{Catalogue, Cover, scan};
+use localbeat_server::layout::{Layout, LibraryFolder};
+use localbeat_server::library::{Catalogue, Cover, scan, short_hash};
 use std::path::Path;
 
 fn catalogue() -> Catalogue {
-    let root = common::fixtures();
-    scan(&[root.join("FLAC"), root.join("Miscellaneous")], None)
+    scan(&Layout::new(common::fixtures()), None)
 }
 
 fn album<'a>(cat: &'a Catalogue, name: &str) -> &'a localbeat_server::library::Album {
@@ -128,7 +128,7 @@ fn ids_are_stable_across_scans() {
 fn rescan_reuses_unchanged_and_sees_new_files() {
     let root = common::scratch("rescan-lib");
     common::make_fixtures(&root);
-    let libs = [root.join("FLAC"), root.join("Miscellaneous")];
+    let libs = Layout::new(&root);
     let first = scan(&libs, None);
     // A new album arrives; one song is re-ripped (new content, new size).
     let new_dir = root.join("FLAC/New Artist/New Album");
@@ -154,4 +154,34 @@ fn damaged_tags_are_read_as_far_as_possible() {
     let s = cat.songs.values().find(|s| s.rel == "Somebody - Bad Year.mp3").expect("the file is served");
     assert_eq!((s.title.as_str(), s.artist.as_str(), s.year), ("Bad Year", "Somebody", 0));
     assert_eq!(s.duration_secs, 2);
+}
+
+/// The same song path in FLAC and Miscellaneous: two songs, not one hiding
+/// the other. The FLAC keeps the plain id; so does the Miscellaneous one until
+/// FLAC gets the same path (docs/adr/0001-song-ids-stay-path-only.md).
+#[test]
+fn same_song_path_in_both_library_folders() {
+    let root = common::scratch("collision-lib");
+    let path = "Artist/Album/01. Artist - Same.flac";
+    let song = common::fixtures().join("FLAC/Loose Song.flac");
+    let misc = root.join("Miscellaneous/Artist/Album");
+    std::fs::create_dir_all(&misc).unwrap();
+    std::fs::copy(&song, misc.join("01. Artist - Same.flac")).unwrap();
+    let layout = Layout::new(&root);
+    let plain = format!("s{}", short_hash(path));
+
+    let first = scan(&layout, None);
+    assert_eq!(first.songs.len(), 1);
+    assert_eq!(first.songs[&plain].folder, LibraryFolder::Miscellaneous, "alone, it keeps the plain id");
+
+    let flac = root.join("FLAC/Artist/Album");
+    std::fs::create_dir_all(&flac).unwrap();
+    std::fs::copy(&song, flac.join("01. Artist - Same.flac")).unwrap();
+    let second = scan(&layout, Some(&first));
+    let both: Vec<_> = second.songs.values().filter(|s| s.rel == path).collect();
+    assert_eq!(both.len(), 2, "both copies are songs");
+    assert_eq!(second.songs[&plain].folder, LibraryFolder::Flac, "the FLAC has the plain id");
+    let other = both.iter().find(|s| s.folder == LibraryFolder::Miscellaneous).unwrap();
+    assert_ne!(other.id, plain);
+    assert_eq!(other.id, localbeat_server::layout::song_id(LibraryFolder::Miscellaneous, path, true));
 }

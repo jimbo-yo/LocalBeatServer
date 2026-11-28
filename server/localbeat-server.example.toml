@@ -5,9 +5,9 @@
 # nothing is reachable from the internet or the home network.
 listen = "127.0.0.1:4534"
 
-# Music folders, read only. The FLAC masters, plus the Miscellaneous area
-# (AAC / MP3 / Opus are served as they are).
-libraries = ["/home/me/Music/FLAC", "/home/me/Music/Miscellaneous"]
+# The music folder, read only: FLAC (the masters) and Miscellaneous (AAC /
+# MP3 / Opus, served as they are) inside it (server/src/layout.rs).
+music = "/home/me/Music"
 
 # Converted Opus copies (~1/5 the size of the FLAC). Disposable: delete it any
 # time and it rebuilds in the background.

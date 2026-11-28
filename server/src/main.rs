@@ -1,6 +1,8 @@
 //! Usage:
 //!   localbeat-server [config.toml]   (default: ./localbeat-server.toml)
-//!   localbeat-server retag <LIBRARY> (reads JSONL tag updates on stdin)
+//!   localbeat-server retag <MUSIC>   (reads JSONL tag updates on stdin)
+//!   localbeat-server remove <MUSIC>  (reads song paths on stdin)
+//!   localbeat-server people …        (devices: sudo localbeat-people …)
 //!   localbeat-server fmp4 <FILE>     (the file as stream?format=fmp4 sends it, on stdout)
 
 use anyhow::Result;
@@ -10,6 +12,12 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("retag") {
         return localbeat_server::retag::cli(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("people") {
+        std::process::exit(localbeat_server::people::cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("remove") {
+        return localbeat_server::remove::cli(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("fmp4") {
         return localbeat_server::fmp4::cli(&args[1..]);

@@ -5,7 +5,7 @@
 listen = "0.0.0.0:4533"
 
 # Same music folders as prod, mounted read-only.
-libraries = ["/srv/music/FLAC", "/srv/music/Miscellaneous"]
+music = "/srv/music"
 
 # Isolated cache & playlists (mapped to /var/cache/localbeat-dev and /var/lib/localbeat-dev on host).
 cache = "/var/cache/localbeat"

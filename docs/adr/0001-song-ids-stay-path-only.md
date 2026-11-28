@@ -1,0 +1,3 @@
+# Song ids stay a hash of the song path; only a colliding Miscellaneous song is qualified
+
+A song id is a hash of its song path alone, with no library folder in it, so the same path in FLAC and Miscellaneous would collide. We kept that id for every existing song and give a qualified id (hashed from `Miscellaneous/` + song path) only to a Miscellaneous song whose song path also exists in FLAC. Putting the library folder into every id would have renamed every song: every Opus copy in the cache (named by id) would be converted again, and ids saved by LocalBeat and Studio would break. Collisions need the same file name and extension in both folders, which a lossless/lossy split almost never produces.

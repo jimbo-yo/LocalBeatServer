@@ -12,14 +12,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
-
-const AUDIO: &[&str] = &["flac", "opus", "ogg", "m4a", "mp3"];
+use crate::layout::{self, Layout, LibraryFolder};
 
 #[derive(Debug, Clone)]
 pub struct Song {
     pub id: String,
     pub path: PathBuf,
-    /// Relative to its library folder ("Artist/Album/01. Artist - Title.flac").
+    /// Its library folder.
+    pub folder: LibraryFolder,
+    /// Its song path: relative to its library folder, `/` between parts
+    /// ("Artist/Album/01. Artist - Title.flac").
     pub rel: String,
     pub suffix: String,
     pub size: u64,
@@ -131,16 +133,17 @@ fn file_ctime(_meta: &std::fs::Metadata) -> (i64, i64) {
     (0, 0)
 }
 
-/// Scans the libraries. Songs unchanged since [previous] (same path, size,
+/// Scans the library folders. Songs unchanged since [previous] (same path, size,
 /// modified time and ctime) are reused, so a rescan only reads new or changed files.
-pub fn scan(libraries: &[PathBuf], previous: Option<&Catalogue>) -> Catalogue {
+pub fn scan(layout: &Layout, previous: Option<&Catalogue>) -> Catalogue {
     let known: HashMap<&Path, &Song> = previous
         .map(|c| c.songs.values().map(|s| (s.path.as_path(), s)).collect())
         .unwrap_or_default();
     let mut songs = Vec::new();
     let mut covers: HashMap<PathBuf, PathBuf> = HashMap::new();
-    for lib in libraries {
-        for entry in WalkDir::new(lib).follow_links(true).into_iter().filter_map(Result::ok) {
+    for folder in LibraryFolder::ALL {
+        let lib = layout.folder(folder);
+        for entry in WalkDir::new(&lib).follow_links(true).into_iter().filter_map(Result::ok) {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -152,10 +155,10 @@ pub fn scan(libraries: &[PathBuf], previous: Option<&Catalogue>) -> Catalogue {
                 }
                 continue;
             }
-            let suffix = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
-            if !AUDIO.contains(&suffix.as_str()) {
+            if !layout::is_playable(path) {
                 continue;
             }
+            let suffix = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
             let Ok(meta) = entry.metadata() else { continue };
             let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
             let (ctime, ctime_nsec) = file_ctime(&meta);
@@ -165,17 +168,23 @@ pub fn scan(libraries: &[PathBuf], previous: Option<&Catalogue>) -> Catalogue {
                     continue;
                 }
             }
-            let rel = path.strip_prefix(lib).unwrap_or(path).to_string_lossy().into_owned();
-            match read_song(path, &rel, &suffix, meta.len(), modified, ctime, ctime_nsec) {
+            let Some(rel) = layout.song_path(folder, path) else { continue };
+            match read_song(path, folder, &rel, &suffix, meta.len(), modified, ctime, ctime_nsec) {
                 Ok(s) => songs.push(s),
                 Err(e) => tracing::warn!("can't read {}: {e}", path.display()),
             }
         }
     }
+    // Ids last: a Miscellaneous song's id depends on whether FLAC has its song path.
+    let in_flac: std::collections::HashSet<String> =
+        songs.iter().filter(|s| s.folder == LibraryFolder::Flac).map(|s| s.rel.clone()).collect();
+    for s in &mut songs {
+        s.id = layout::song_id(s.folder, &s.rel, in_flac.contains(&s.rel));
+    }
     build(songs, &covers)
 }
 
-fn read_song(path: &Path, rel: &str, suffix: &str, size: u64, modified: u64, ctime: i64, ctime_nsec: i64) -> anyhow::Result<Song> {
+fn read_song(path: &Path, folder: LibraryFolder, rel: &str, suffix: &str, size: u64, modified: u64, ctime: i64, ctime_nsec: i64) -> anyhow::Result<Song> {
     // A damaged tag (an ID3 year "19__" in one old MP3) makes the normal read
     // refuse the whole file; read it again skipping what can't be read, rather
     // than leave the song out. Nothing is guessed: broken items are dropped.
@@ -210,8 +219,9 @@ fn read_song(path: &Path, rel: &str, suffix: &str, size: u64, modified: u64, cti
     let ai_enriched = crate::retag::read_ai_enriched_path(path, file.file_type());
     let pictures = tag.map(|t| t.pictures()).unwrap_or_default();
     Ok(Song {
-        id: format!("s{}", short_hash(rel)),
+        id: String::new(),
         path: path.to_path_buf(),
+        folder,
         rel: rel.to_string(),
         suffix: suffix.to_string(),
         size,

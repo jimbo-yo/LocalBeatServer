@@ -14,7 +14,8 @@ const BOB: &str = "Zu5eN1aT6gWf0oYi2rMb7kQx";
 fn config(people: Option<&Path>) -> Config {
     Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        libraries: vec![common::fixtures().join("FLAC")],
+        music: Some(common::fixtures().to_path_buf()),
+        libraries: vec![],
         cache: common::scratch("logins-cache"),
         workers: Some(1),
         rescan_minutes: 10,
@@ -82,7 +83,7 @@ fn settings_need_users_or_a_people_folder() {
     let dir = common::scratch("logins-settings");
     let write = |name: &str, extra: &str| {
         let path = dir.join(name);
-        std::fs::write(&path, format!("listen = \"127.0.0.1:0\"\nlibraries = [\"/srv/music\"]\ncache = \"/tmp/c\"\n{extra}")).unwrap();
+        std::fs::write(&path, format!("listen = \"127.0.0.1:0\"\nmusic = \"/srv/music\"\ncache = \"/tmp/c\"\n{extra}")).unwrap();
         path
     };
     assert!(Config::load(&write("none.toml", "")).is_err());
@@ -99,4 +100,24 @@ fn names() {
     for bad in ["", "Jim", "-jim", "jim pixel", "jim.pixel", "jim/../x", &"a".repeat(32)] {
         assert!(!valid_name(bad), "{bad}");
     }
+}
+
+/// `music`, or the old `libraries` when it names one music folder's FLAC
+/// and Miscellaneous; anything else is refused.
+#[test]
+fn settings_music_folder() {
+    let dir = common::scratch("logins-music");
+    let load = |name: &str, lib: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("listen = \"127.0.0.1:0\"\n{lib}\ncache = \"/tmp/c\"\npeople = \"/p\"\n")).unwrap();
+        Config::load(&path).and_then(|c| c.layout())
+    };
+    let music = std::path::Path::new("/srv/music");
+    assert_eq!(load("music.toml", "music = \"/srv/music\"").unwrap().music(), music);
+    let old = load("old.toml", "libraries = [\"/srv/music/FLAC\", \"/srv/music/Miscellaneous\"]").unwrap();
+    assert_eq!(old.music(), music);
+    assert!(load("none.toml", "").is_err());
+    assert!(load("odd.toml", "libraries = [\"/home/me/Songs\"]").is_err());
+    assert!(load("split.toml", "libraries = [\"/a/FLAC\", \"/b/Miscellaneous\"]").is_err());
+    assert!(load("both.toml", "music = \"/srv/music\"\nlibraries = [\"/srv/music/FLAC\"]").is_err());
 }

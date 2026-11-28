@@ -427,6 +427,8 @@ ExecStart=/usr/local/sbin/localbeat-backup schedule-soon --delay 900
 EOF
 write_unit /etc/systemd/system/localbeat-backup-debounce.service "$want_debounce_svc"
 
+# The library folders (FLAC, Miscellaneous) are defined by the server:
+# server/src/layout.rs.
 read -r -d '' want_watch_path <<EOF || true
 [Unit]
 Description=Watch LocalBeat music library for new albums to back up
