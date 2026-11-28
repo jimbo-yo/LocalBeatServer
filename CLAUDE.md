@@ -393,8 +393,11 @@ order of work for the whole suite). Decided by the user 2026-11-17:
   path, else recording, else folded artist + title (FLAC first, same album,
   closest length). After each scan, entries found under a new path get it;
   ones not found stay in the file and are left out of replies (`missing`).
-- Code `src/playlists.rs` (store, lookup), handlers in `subsonic.rs`.
-  Tests `tests/playlists.rs` (devices of one user, sharing, editing,
+- Code `src/playlists.rs`: the store, the lookup and the rules behind
+  `Store::session(user, catalogue, users)` (list, get, create, replace, edit,
+  delete; errors NotFound / NotOwner / UnknownSong / UnknownUser / BadIndex);
+  `subsonic.rs` only reads parameters, maps errors to codes and writes JSON.
+  Tests `tests/playlist_rules.rs` (the rules, no HTTP), `tests/playlists.rs` (devices of one user, sharing, editing,
   formPost, restarts, renamed / replaced / vanished songs, users file)
 - On the Mac 2026-11-17: built in WSL Fedora 45 (same glibc as the Mac),
   staged in ~/localbeat (old binary kept as `localbeat-server.prev-20261117`),
