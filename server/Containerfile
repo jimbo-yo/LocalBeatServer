@@ -1,0 +1,52 @@
+# Multi-stage Containerfile for LocalBeatServer (OCI-compatible: Podman, Docker, WSL Containers).
+# Build from the repo root:
+#   podman build -t localbeat-server server/
+#   docker build -f server/Containerfile -t localbeat-server server/
+
+FROM docker.io/library/rust:1-slim-trixie AS builder
+WORKDIR /build
+
+# Cache dependency compilation separately from application source changes.
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src \
+    && printf 'pub fn _stub() {}\n' > src/lib.rs \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && cargo build --release --locked \
+    && rm -rf src \
+              target/release/localbeat-server \
+              target/release/deps/*localbeat_server* \
+              target/release/.fingerprint/localbeat-server-*
+
+COPY src ./src
+RUN cargo build --release --locked \
+    && strip target/release/localbeat-server
+
+
+FROM docker.io/library/debian:trixie-slim
+
+# Runtime tools invoked by localbeat-server:
+#   - flac       -> metaflac (strips ReplayGain/R128 tags before Opus conversion)
+#   - opus-tools -> opusenc  (FLAC -> Opus 160 kbps background & on-demand conversion)
+#   - fastfetch  -> optional host/system info for getServerStatus
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        flac \
+        opus-tools \
+        fastfetch \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --user-group --no-create-home \
+               --home-dir /nonexistent --shell /usr/sbin/nologin localbeat \
+    && install -d -m 750 -o localbeat -g localbeat \
+               /etc/localbeat \
+               /var/cache/localbeat \
+               /var/lib/localbeat
+
+COPY --from=builder /build/target/release/localbeat-server /usr/local/bin/localbeat-server
+
+ENV RUST_LOG=info,lofty=error
+EXPOSE 4533
+
+USER localbeat
+
+ENTRYPOINT ["/usr/local/bin/localbeat-server"]
+CMD ["/etc/localbeat/server.toml"]

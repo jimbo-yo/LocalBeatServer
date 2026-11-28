@@ -1,0 +1,52 @@
+# LocalBeat dev server — Podman Quadlet for Fedora Server.
+# Installed to /etc/containers/systemd/localbeat-server-dev.container by install.sh
+# (systemd generates localbeat-server-dev.service from this file).
+#
+# Shares the music library (/srv/music) read-only with prod, while keeping its
+# own config, port (4534), Opus cache, and playlists completely isolated.
+
+[Unit]
+Description=LocalBeat music server (dev container)
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/srv/music
+
+[Container]
+# Swap to ghcr.io/<user>/localbeat-server:dev once GitHub Actions CI/CD is set up.
+Image=localhost/localbeat-server:dev
+ContainerName=localbeat-server-dev
+
+# Replaced by install.sh with the host `localbeat` user's UID/GID.
+User=__LOCALBEAT_UID__
+Group=__LOCALBEAT_GID__
+
+# Exposed on port 4534 (inside the container, dev.toml still listens on 0.0.0.0:4533).
+# Change to 127.0.0.1:4534:4533 if you only want loopback / SSH-tunnel access.
+PublishPort=4534:4533
+Environment=RUST_LOG=debug,lofty=error
+
+ReloadSignal=SIGHUP
+
+# Shared read-only music and logins; isolated writable cache & playlists.
+Volume=/srv/music:/srv/music:ro
+Volume=/etc/localbeat/dev.toml:/etc/localbeat/server.toml:ro
+Volume=/etc/localbeat/people:/etc/localbeat/people:ro
+Volume=/etc/localbeat/users:/etc/localbeat/users:ro
+Volume=/var/cache/localbeat-dev:/var/cache/localbeat:rw
+Volume=/var/lib/localbeat-dev:/var/lib/localbeat:rw
+
+ReadOnly=true
+Tmpfs=/tmp
+DropCapability=ALL
+NoNewPrivileges=true
+SecurityLabelDisable=true
+
+[Service]
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=multi-user.target

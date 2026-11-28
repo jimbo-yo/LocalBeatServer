@@ -399,6 +399,50 @@ a person on the page also removes their writer key; the people table has a
 ~/localbeat; needs wg, openssl, qrencode). To do on the Mac: copy host/,
 run setup.sh, run test-admin.sh.
 
+## Containerization (started 2026-11-27)
+
+- **Goal:** package `localbeat-server` as a portable OCI image so it can run on
+  the Fedora Server Mac Mini (separate **prod** and **dev** containers sharing
+  `/srv/music`), natively on Windows 11 via WSL Containers (`wslc.exe`), or
+  anywhere with Podman/Docker. Later: GitHub Actions CI/CD publishing to GHCR.
+- **Fedora Server runner: Podman + Quadlets** (not Kubernetes — overkill for a
+  single 8 GB host). Host-level pieces (`macfan`, `power-on-after-power-cut`,
+  WireGuard, `firewalld`, SSH `localbeat-writer-session`, `localbeat-backup`,
+  `localbeat-admin`) stay on the host.
+- **Image (`server/Containerfile`, `server/.dockerignore`):** multi-stage
+  `rust:1-slim-trixie` → `debian:trixie-slim`, installs `flac` (`metaflac`),
+  `opus-tools` (`opusenc`), and `fastfetch`, runs as non-root `localbeat`,
+  `ENTRYPOINT ["/usr/local/bin/localbeat-server"]`, default `CMD`
+  `/etc/localbeat/server.toml`. First build succeeded 2026-11-27.
+  `server/src/main.rs` now handles `SIGTERM`/`SIGINT` (`with_graceful_shutdown`)
+  so container stops exit immediately instead of waiting 10 s for `SIGKILL`.
+- **Prod + dev mounts and isolation (`server/dist/quadlets/`):**
+  - `localbeat-server.container` (prod, port `4533`),
+    `localbeat-server-dev.container` (dev, port `4534 -> 4533`),
+    `dev.example.toml`, and `install.sh <dev|prod|both>` (stamps the host
+    `localbeat` UID/GID so existing permissions work untouched).
+  - `/srv/music` mounted **read-only (`:ro`)** into both containers;
+    `SecurityLabelDisable=true` avoids relabeling the 800 GB XFS volume or
+    disrupting SSH writers.
+  - `/etc/localbeat/{server.toml|dev.toml,people,users}` mounted `:ro`;
+    `ReloadSignal=SIGHUP` keeps `localbeat-people`'s
+    `systemctl reload localbeat-server` working.
+  - Writable mounts are separate per container: prod uses
+    `/var/cache/localbeat` and `/var/lib/localbeat`; dev uses
+    `/var/cache/localbeat-dev` and `/var/lib/localbeat-dev`.
+  - Portable `server/compose.yml` added for local/cross-OS Compose testing.
+- **Gotchas & next steps:**
+  - `host/localbeat-writer-session` runs `/usr/local/bin/localbeat-server retag
+    /srv/music` directly on the host — keep that host binary updated when
+    `retag.rs` changes (can extract it from the prod image with `podman cp`).
+  - Before cutting prod over to `localbeat-server.container`, move
+    `/etc/systemd/system/localbeat-server.service` aside so it does not shadow
+    the generated Quadlet unit. `localbeat-server-dev.container` can run
+    side-by-side right away with zero impact on prod.
+  - Next: rebuild image (picking up `SIGTERM` shutdown, e.g. on Windows), ship
+    to the Mac Mini (`podman save ... | ssh <mac> sudo podman load`), test dev
+    on `:4534`, then cut prod over and add GitHub Actions CI/CD (`ghcr.io`).
+
 ## Installing and onboarding (decided 2026-11-09)
 
 **Runs as a normal background program, no containers** (user: "the less the

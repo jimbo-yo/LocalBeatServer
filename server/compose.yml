@@ -1,0 +1,34 @@
+# Portable Compose file for running LocalBeatServer locally or on another host
+# (works with `podman compose`, `docker compose`, or Windows 11 WSL).
+#
+# Quick start from server/:
+#   MUSIC_DIR=~/Music CONFIG_FILE=./localbeat-server.toml podman compose up --build
+
+services:
+  localbeat-dev:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/localbeat-server:dev
+    ports:
+      - "${DEV_PORT:-4534}:4533"
+    environment:
+      RUST_LOG: "${RUST_LOG:-debug,lofty=error}"
+    volumes:
+      - "${MUSIC_DIR:?set MUSIC_DIR to your music folder}:/srv/music:ro"
+      - "${CONFIG_FILE:-./localbeat-server.toml}:/etc/localbeat/server.toml:ro"
+      - localbeat-dev-cache:/var/cache/localbeat
+      - localbeat-dev-state:/var/lib/localbeat
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - label=disable
+    restart: unless-stopped
+
+volumes:
+  localbeat-dev-cache:
+  localbeat-dev-state:

@@ -1,0 +1,26 @@
+# Settings for the dev container (/etc/localbeat/dev.toml on Fedora Server).
+# Mounted into localbeat-server-dev as /etc/localbeat/server.toml (:ro).
+
+# Inside the container, listen on 4533; the Quadlet maps host 4534 -> container 4533.
+listen = "0.0.0.0:4533"
+
+# Same music folders as prod, mounted read-only.
+libraries = ["/srv/music/FLAC", "/srv/music/Miscellaneous"]
+
+# Isolated cache & playlists (mapped to /var/cache/localbeat-dev and /var/lib/localbeat-dev on host).
+cache = "/var/cache/localbeat"
+playlists = "/var/lib/localbeat/playlists"
+
+# Keep dev background encoding light so it doesn't compete with prod.
+workers = 1
+rescan_minutes = 10
+
+# Share prod's per-person logins & user-device map (mounted read-only).
+# Reload with: sudo systemctl reload localbeat-server-dev
+people = "/etc/localbeat/people"
+users = "/etc/localbeat/users"
+
+# Optional extra dev-only login:
+# [[user]]
+# name = "dev"
+# password = "change-me-to-a-long-secret"

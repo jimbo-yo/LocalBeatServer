@@ -1,0 +1,15 @@
+# Read by Podman (fallback when no .containerignore), Docker, and WSL Containers.
+# Keep host build artifacts, secrets, and test fixtures out of the build context.
+target/
+tests/
+dist/
+
+localbeat-server.toml
+*.local.toml
+
+Containerfile
+Dockerfile
+.dockerignore
+.containerignore
+*.swp
+.git
