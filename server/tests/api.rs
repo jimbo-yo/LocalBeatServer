@@ -292,10 +292,13 @@ async fn retag_preserves_mtime_and_serves_moods_and_ai_enriched() {
     assert!(out_str.contains("updated FLAC/Bruce Springsteen/Born to Run/01."), "{out_str}");
     assert!(out_str.contains("updated Miscellaneous/"), "{out_str}");
 
-    // mtime (and therefore "Recently added") is preserved.
+    // The modified second (and so "Recently added") is kept; the time itself
+    // moves, so the stamp changes even without ctime.
+    let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     for (rel, orig) in tracks.iter().zip(&orig_mtimes) {
         let now = std::fs::metadata(root.join("FLAC").join(rel)).unwrap().modified().unwrap();
-        assert_eq!(now, *orig, "mtime preserved for {rel}");
+        assert_eq!(secs(now), secs(*orig), "modified second kept for {rel}");
+        assert_ne!(now, *orig, "modified time moved for {rel}");
     }
 
     // Rescan picks up the new tags.

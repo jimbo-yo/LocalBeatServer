@@ -62,13 +62,10 @@ impl Converter {
         Ok(Converter { dir, tmp, jobs: Mutex::new(HashMap::new()), background: Arc::new(Semaphore::new(workers)) })
     }
 
-    /// Where a song's Opus copy lives; the name changes when the FLAC (or its tags) does.
+    /// Where a song's Opus copy lives; the name changes with the song's stamp
+    /// (the FLAC or its tags changed).
     pub fn path_for(&self, song: &Song) -> PathBuf {
-        if song.ctime > 0 {
-            self.dir.join(format!("{}-{}-{}-{}.opus", song.id, song.modified, song.size, song.ctime))
-        } else {
-            self.dir.join(format!("{}-{}-{}.opus", song.id, song.modified, song.size))
-        }
+        self.dir.join(format!("{}-{}.opus", song.id, song.stamp.cache_key()))
     }
 
     /// The song as Opus: ready, or converting right now (started if need be).
@@ -176,6 +173,18 @@ impl Converter {
 
     /// Deletes Opus copies of songs that are gone or were re-ripped.
     pub fn prune(&self, catalogue: &Catalogue) {
+        // One-time (2026-11-28): copies named by the old key (whole seconds)
+        // get the new name rather than being converted again. Remove this, and
+        // Stamp::legacy_cache_key, once the server has run it.
+        for s in catalogue.songs.values().filter(|s| needs_conversion(s)) {
+            let new = self.path_for(s);
+            if !new.exists() {
+                let old = self.dir.join(format!("{}-{}.opus", s.id, s.stamp.legacy_cache_key()));
+                if old.exists() {
+                    let _ = std::fs::rename(&old, &new);
+                }
+            }
+        }
         let keep: std::collections::HashSet<PathBuf> = catalogue.songs.values().map(|s| self.path_for(s)).collect();
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
             for e in entries.flatten() {

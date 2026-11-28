@@ -31,6 +31,10 @@ A song file the server serves and can retag (FLAC, Opus, Ogg, M4A, MP3).
 **Music file**:
 Any song file, playable or not (also DRM-protected M4P, WAV, AIFF); it can be removed, and a folder holding one still counts as holding music.
 
+**Version stamp**:
+What tells the server a song file changed (re-ripped, retagged): when it moves, the song is read again and gets a new Opus copy. A retag changes the stamp but not when the song counts as added.
+_Avoid_: mtime (it is only part of it)
+
 ## People and devices
 
 **Device**:

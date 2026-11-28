@@ -8,8 +8,8 @@
 //!
 //! Writes GENRE, MOOD, LOCALBEAT_AI_ENRICHED and/or front cover art using the
 //! format's native tag (so custom tags like ACCURATERIP/CDTOC are never lost)
-//! while preserving file modification time (`mtime`), so "Recently added" stays
-//! intact; the server's scanner detects the change via `ctime` (inode change time).
+//! while keeping the file's modified second, so "Recently added" stays intact;
+//! the time moves by a millisecond so the scanner sees the change (`crate::stamp`).
 
 use anyhow::{Context, Result, anyhow, bail};
 use lofty::TextEncoding;
@@ -233,8 +233,8 @@ pub fn read_ai_enriched_path(path: &Path, file_type: FileType) -> Option<String>
     }
 }
 
-/// Writes genres, moods, and/or the AI-enriched marker into `path`, preserving
-/// its modification time (`mtime`).
+/// Writes genres, moods, and/or the AI-enriched marker into `path`, keeping
+/// its modified second (`crate::stamp::nudged`).
 pub fn write_tags(
     path: &Path,
     genres: Option<&[String]>,
@@ -245,7 +245,7 @@ pub fn write_tags(
 }
 
 /// Writes genres, moods, AI-enriched marker, and/or front cover art into `path`,
-/// preserving its modification time (`mtime`).
+/// keeping its modified second (`crate::stamp::nudged`).
 pub fn write_tags_and_cover(
     path: &Path,
     genres: Option<&[String]>,
@@ -370,8 +370,9 @@ pub fn write_tags_and_cover(
     }
 
     if let Some(mtime) = orig_mtime {
-        // Restore mtime so "Recently added" isn't scrambled; ctime still updates on Unix.
-        let _ = std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(mtime));
+        // Keep the modified second ("Recently added"), moved a millisecond so the
+        // song's stamp changes even with no ctime (crate::stamp).
+        let _ = std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(crate::stamp::nudged(mtime)));
     }
     Ok(())
 }
