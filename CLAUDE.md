@@ -271,7 +271,11 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   adding or revoking needs no restart. `[[user]]` in the settings still
   works and wins over a people file of the same name; the Mac has none
   since 2026-11-13 (`dev` removed: per-person logins only). Bad names, secrets under 16 characters and
-  hidden files are skipped with a warning. Tests: `tests/logins.rs`
+  hidden files are skipped with a warning. Code `src/logins.rs` (2026-11-28):
+  the logins and the users file are one snapshot, swapped whole on reload;
+  its `authenticate` (token, `p`, `enc:`) returns the caller (device and
+  user), which the handlers use. Tests: `tests/logins.rs`, unit tests in
+  `logins.rs`
 - `localbeat-people add NAME` makes the WireGuard peer *and* the login and
   shows two QR codes (1: WireGuard config; 2: the
   `localbeat://connect?server=http%3A%2F%2F10.8.0.1%3A4533&user=NAME&secret=…`

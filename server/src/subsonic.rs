@@ -15,7 +15,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use md5::{Digest, Md5};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -129,28 +128,6 @@ pub fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Subsonic auth: `t = md5(password + s)`, or `p` (plain, or `enc:` + hex).
-pub fn authenticate(state: &AppState, p: &Params) -> Result<(), Response> {
-    let Some(user) = p.get("u") else { return Err(error(code::MISSING_PARAM, "Missing parameter: u")) };
-    let logins = state.logins.read().unwrap().clone();
-    let Some(account) = logins.iter().find(|a| &a.name == user) else {
-        return Err(error(code::WRONG_AUTH, "Wrong username or password"));
-    };
-    let good = if let (Some(t), Some(s)) = (p.get("t"), p.get("s")) {
-        let expected = hex::encode(Md5::digest(format!("{}{}", account.password, s).as_bytes()));
-        constant_time_eq(t.to_lowercase().as_bytes(), expected.as_bytes())
-    } else if let Some(pw) = p.get("p") {
-        let pw = match pw.strip_prefix("enc:") {
-            Some(h) => String::from_utf8(hex::decode(h).unwrap_or_default()).unwrap_or_default(),
-            None => pw.clone(),
-        };
-        constant_time_eq(pw.as_bytes(), account.password.as_bytes())
-    } else {
-        return Err(error(code::MISSING_PARAM, "Missing parameter: t and s, or p"));
-    };
-    if good { Ok(()) } else { Err(error(code::WRONG_AUTH, "Wrong username or password")) }
-}
-
 fn scan_status(scanning: bool, count: usize, last: Option<std::time::SystemTime>) -> Value {
     let mut v = json!({ "scanning": scanning, "count": count });
     if let Some(t) = last {
@@ -160,10 +137,6 @@ fn scan_status(scanning: bool, count: usize, last: Option<std::time::SystemTime>
     v
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 /// `/rest/<method>` and `/rest/<method>.view`.
 pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<String>, req: Request) -> Response {
     let method = method.strip_suffix(".view").unwrap_or(&method).to_string();
@@ -171,9 +144,14 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
         Ok(x) => x,
         Err(r) => return r,
     };
-    if let Err(r) = authenticate(&state, &p) {
-        return r;
-    }
+    // One snapshot of the logins for the whole call: the caller's user and the
+    // users to share with come from the same users file.
+    let logins = state.logins();
+    let caller = match logins.authenticate(p.get("u").map(String::as_str), p.get("t").map(String::as_str), p.get("s").map(String::as_str), p.get("p").map(String::as_str)) {
+        Ok(c) => c,
+        Err(crate::logins::Refused::Missing(what)) => return error(code::MISSING_PARAM, &format!("Missing parameter: {what}")),
+        Err(crate::logins::Refused::Wrong) => return error(code::WRONG_AUTH, "Wrong username or password"),
+    };
     let cat = state.catalogue.read().unwrap().clone();
     let int = |k: &str, default: usize| p.get(k).and_then(|v| v.parse().ok()).unwrap_or(default);
     match method.as_str() {
@@ -201,11 +179,11 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
         // Studio's "Server status" window). Any login: system facts only.
         "getServerStatus" => ok(json!({ "serverStatus": crate::status::status(&state).await })),
         "getPlaylists" | "getPlaylist" | "createPlaylist" | "updatePlaylist" | "deletePlaylist" => {
-            playlist_call(&state, &cat, &method, &p)
+            playlist_call(&state, &logins, &caller, &cat, &method, &p)
         }
         // The users, for sharing a playlist (any login; names only).
         "getUsers" => {
-            let users: Vec<Value> = state.user_names().into_iter().map(|u| json!({ "username": u })).collect();
+            let users: Vec<Value> = logins.user_names().into_iter().map(|u| json!({ "username": u })).collect();
             ok(json!({ "users": { "user": users } }))
         }
         "getMusicFolders" => ok(json!({ "musicFolders": { "musicFolder": [{ "id": 1, "name": "Music" }] } })),
@@ -457,8 +435,8 @@ pub const PLAYLIST_SHARING: &str = "localbeatPlaylistSharing";
 /// Our OpenSubsonic extension: `aiEnriched` marker on songs and albums.
 pub const AI_TAGS: &str = "localbeatAiTags";
 
-fn playlist_call(state: &AppState, cat: &Catalogue, method: &str, p: &Params) -> Response {
-    match playlist_reply(state, cat, method, p) {
+fn playlist_call(state: &AppState, logins: &crate::logins::Logins, caller: &crate::logins::Caller, cat: &Catalogue, method: &str, p: &Params) -> Response {
+    match playlist_reply(state, logins, caller, cat, method, p) {
         Ok(r) => r,
         Err(e) => {
             let c = match e {
@@ -473,9 +451,8 @@ fn playlist_call(state: &AppState, cat: &Catalogue, method: &str, p: &Params) ->
 }
 
 /// Parameters in, JSON out; the rules are in [`playlists::Session`].
-fn playlist_reply(state: &AppState, cat: &Catalogue, method: &str, p: &Params) -> Result<Response, playlists::Error> {
-    let me = state.user_of(p.get("u").map(String::as_str).unwrap_or_default());
-    let mut s = state.playlists.session(&me, cat, state.user_names())?;
+fn playlist_reply(state: &AppState, logins: &crate::logins::Logins, caller: &crate::logins::Caller, cat: &Catalogue, method: &str, p: &Params) -> Result<Response, playlists::Error> {
+    let mut s = state.playlists.session(&caller.user, cat, logins.user_names())?;
     // `sharedWith` repeated, or comma-separated; given empty, nobody.
     let given = p.all("sharedWith");
     let shared = (!given.is_empty()).then(|| given.iter().flat_map(|v| v.split(',')).map(String::from).collect::<Vec<_>>());
