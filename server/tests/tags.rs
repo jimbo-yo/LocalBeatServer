@@ -58,12 +58,34 @@ fn round_trip_in_every_format() {
         assert!(!before.0.is_empty(), "{name}: has a title");
 
         // Written as given, read back by the one rule: split, trimmed, no repeats.
-        let genres = vec!["Rock; Pop".to_string(), "Jazz".into(), " rock".into()];
-        let moods = vec!["Calm".to_string()];
-        let change = Change { genres: Some(&genres), moods: Some(&moods), ai_enriched: Some(Some("v1")), cover: Some((&cover, &MimeType::Jpeg)) };
+        let genres = vec!["Rock; Pop".to_string(), "Jazz".into(), " rock".into(), "Christmas".into()];
+        let moods = vec!["Calm".to_string(), "Nostalgic".into()];
+        let occasions = vec!["Dinner Party; Studying".to_string(), " dinner party ".into()];
+        let change = Change {
+            genres: Some(&genres),
+            moods: Some(&moods),
+            energy: Some(Some("Low")),
+            tempo: Some(Some("Slow")),
+            vocal: Some(Some("Vocal")),
+            familiarity: Some(Some("Deep cut")),
+            occasions: Some(&occasions),
+            song_year: Some(Some(1971)),
+            ai_enriched: Some(Some("v2")),
+            cover: Some((&cover, &MimeType::Jpeg)),
+        };
         tags::write(&p, &change).unwrap();
         let (_, got) = tags::open(&p).unwrap();
-        let want = Tags { genres: vec!["Rock".into(), "Pop".into(), "Jazz".into()], moods: vec!["Calm".into()], ai_enriched: Some("v1".into()) };
+        let want = Tags {
+            genres: vec!["Rock".into(), "Pop".into(), "Jazz".into(), "Christmas".into()],
+            moods: vec!["Calm".into(), "Nostalgic".into()],
+            energy: Some("Low".into()),
+            tempo: Some("Slow".into()),
+            vocal: Some("Vocal".into()),
+            familiarity: Some("Deep cut".into()),
+            occasions: vec!["Dinner Party".into(), "Studying".into()],
+            song_year: Some(1971),
+            ai_enriched: Some("v2".into()),
+        };
         assert_eq!(got, want, "{name}");
         assert_eq!(front_cover(&p).as_deref(), Some(cover.as_slice()), "{name}: cover");
         assert_eq!(title(&p), before.0, "{name}: title kept");
@@ -79,7 +101,22 @@ fn round_trip_in_every_format() {
         assert_eq!(tags::open(&p).unwrap().1, want, "{name}: untouched");
 
         // Removed.
-        tags::write(&p, &Change { genres: Some(&[]), moods: Some(&[]), ai_enriched: Some(None), cover: None }).unwrap();
+        tags::write(
+            &p,
+            &Change {
+                genres: Some(&[]),
+                moods: Some(&[]),
+                energy: Some(None),
+                tempo: Some(None),
+                vocal: Some(None),
+                familiarity: Some(None),
+                occasions: Some(&[]),
+                song_year: Some(None),
+                ai_enriched: Some(None),
+                cover: None,
+            },
+        )
+        .unwrap();
         assert_eq!(tags::open(&p).unwrap().1, Tags::default(), "{name}: removed");
         assert_eq!(front_cover(&p).as_deref(), Some(cover.as_slice()), "{name}: cover left alone");
     }

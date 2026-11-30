@@ -171,7 +171,7 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
         "getOpenSubsonicExtensions" => ok(json!({ "openSubsonicExtensions": [
             { "name": "formPost", "versions": [1] },
             { "name": PLAYLIST_SHARING, "versions": [1] },
-            { "name": AI_TAGS, "versions": [1] },
+            { "name": AI_TAGS, "versions": [1, 2] },
             { "name": crate::status::EXTENSION, "versions": [1] },
             { "name": crate::fmp4::EXTENSION, "versions": [1] },
         ] })),
@@ -422,6 +422,12 @@ pub fn song_json(s: &Song, album: &Album) -> Value {
         v["transcodedSuffix"] = json!("opus");
         v["transcodedContentType"] = json!("audio/ogg");
     }
+    if let Some(ref e) = s.energy { v["energy"] = json!(e); }
+    if let Some(ref t) = s.tempo { v["tempo"] = json!(t); }
+    if let Some(ref vo) = s.vocal { v["vocal"] = json!(vo); }
+    if let Some(ref f) = s.familiarity { v["familiarity"] = json!(f); }
+    if !s.occasions.is_empty() { v["occasions"] = json!(s.occasions); }
+    if let Some(y) = s.song_year { v["songYear"] = json!(y); }
     if let Some(ref v_ai) = s.ai_enriched { v["aiEnriched"] = json!(v_ai); }
     if album.cover.is_some() { v["coverArt"] = json!(album.id); }
     v

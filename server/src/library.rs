@@ -43,7 +43,13 @@ pub struct Song {
     pub original_date: Option<(u32, u32, u32)>,
     pub genres: Vec<String>,
     pub moods: Vec<String>,
-    /// `LOCALBEAT_AI_ENRICHED` marker (e.g. `"v1"`), if AI-enriched.
+    pub energy: Option<String>,
+    pub tempo: Option<String>,
+    pub vocal: Option<String>,
+    pub familiarity: Option<String>,
+    pub occasions: Vec<String>,
+    pub song_year: Option<u16>,
+    /// `LOCALBEAT_AI_ENRICHED` marker (e.g. `"v1"`, `"v2"`), if AI-enriched.
     pub ai_enriched: Option<String>,
     pub musicbrainz_album_id: String,
     /// MUSICBRAINZ_TRACKID in Vorbis comments (Picard, whipper, cyanrip): the recording.
@@ -195,7 +201,7 @@ fn read_song(path: &Path, folder: LibraryFolder, rel: &str, suffix: &str, stamp:
     };
     // Several ARTIST values (cyanrip writes one per artist) read as "A, B".
     let artist = all(ItemKey::TrackArtist).join(", ");
-    let crate::tags::Tags { genres, moods, ai_enriched } = own;
+    let crate::tags::Tags { genres, moods, energy, tempo, vocal, familiarity, occasions, song_year, ai_enriched } = own;
     let pictures = tag.map(|t| t.pictures()).unwrap_or_default();
     Ok(Song {
         id: String::new(),
@@ -218,6 +224,12 @@ fn read_song(path: &Path, folder: LibraryFolder, rel: &str, suffix: &str, stamp:
         original_date: parse_date(&get(ItemKey::OriginalReleaseDate)),
         genres,
         moods,
+        energy,
+        tempo,
+        vocal,
+        familiarity,
+        occasions,
+        song_year,
         ai_enriched,
         musicbrainz_album_id: get(ItemKey::MusicBrainzReleaseId).to_lowercase(),
         musicbrainz_recording_id: get(ItemKey::MusicBrainzRecordingId),

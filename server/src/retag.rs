@@ -31,7 +31,20 @@ pub struct RetagRequest {
     pub genres: Option<Vec<String>>,
     #[serde(default)]
     pub moods: Option<Vec<String>>,
-    /// `Some(Some("v1"))` sets it, `Some(None)` removes it, `None` leaves it alone.
+    /// `Some(Some("High"))` sets it, `Some(None)` removes it, `None` leaves it alone.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub energy: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub tempo: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub vocal: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub familiarity: Option<Option<String>>,
+    #[serde(default)]
+    pub occasions: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_u16")]
+    pub song_year: Option<Option<u16>>,
+    /// `Some(Some("v2"))` sets it, `Some(None)` removes it, `None` leaves it alone.
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub ai_enriched: Option<Option<String>>,
     /// Optional front cover image (base64-encoded JPEG/PNG/WebP/GIF).
@@ -47,6 +60,13 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(Some(Option::<String>::deserialize(d)?))
+}
+
+fn deserialize_double_option_u16<'de, D>(d: D) -> std::result::Result<Option<Option<u16>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<u16>::deserialize(d)?))
 }
 
 /// Decodes standard base64 (ignoring ASCII whitespace) up to `MAX_COVER_BYTES`.
@@ -174,6 +194,10 @@ pub fn process_stream(layout: &Layout, reader: impl BufRead, mut writer: impl Wr
         if let Some(p) = req.path {
             paths.push(p);
         }
+        let energy = req.energy.as_ref().map(|o| o.as_deref());
+        let tempo = req.tempo.as_ref().map(|o| o.as_deref());
+        let vocal = req.vocal.as_ref().map(|o| o.as_deref());
+        let familiarity = req.familiarity.as_ref().map(|o| o.as_deref());
         let marker = req.ai_enriched.as_ref().map(|o| o.as_deref());
         let mut cover_dirs_done: HashSet<PathBuf> = HashSet::new();
         for rel in paths {
@@ -188,7 +212,18 @@ pub fn process_stream(layout: &Layout, reader: impl BufRead, mut writer: impl Wr
                 continue;
             }
             for (folder, full) in targets {
-                let change = tags::Change { genres: req.genres.as_deref(), moods: req.moods.as_deref(), ai_enriched: marker, cover: cover_ref };
+                let change = tags::Change {
+                    genres: req.genres.as_deref(),
+                    moods: req.moods.as_deref(),
+                    energy,
+                    tempo,
+                    vocal,
+                    familiarity,
+                    occasions: req.occasions.as_deref(),
+                    song_year: req.song_year,
+                    ai_enriched: marker,
+                    cover: cover_ref,
+                };
                 match tags::write(&full, &change) {
                     Ok(()) => {
                         if let Some((bytes, mime)) = cover_ref {
@@ -257,5 +292,31 @@ mod tests {
                 "missing Artist/Album/01. Missing.flac",
             ]
         );
+    }
+
+    #[test]
+    fn retag_request_distinguishes_omitted_vs_null_vs_value() {
+        let v1: RetagRequest = serde_json::from_str(r#"{"path":"A/B/01.flac","genres":["Rock"]}"#).unwrap();
+        assert_eq!(v1.energy, None);
+        assert_eq!(v1.song_year, None);
+        assert_eq!(v1.occasions, None);
+
+        let clear: RetagRequest = serde_json::from_str(
+            r#"{"path":"A/B/01.flac","energy":null,"tempo":null,"vocal":null,"familiarity":null,"occasions":[],"song_year":null,"ai_enriched":null}"#
+        ).unwrap();
+        assert_eq!(clear.energy, Some(None));
+        assert_eq!(clear.tempo, Some(None));
+        assert_eq!(clear.vocal, Some(None));
+        assert_eq!(clear.familiarity, Some(None));
+        assert_eq!(clear.occasions, Some(vec![]));
+        assert_eq!(clear.song_year, Some(None));
+        assert_eq!(clear.ai_enriched, Some(None));
+
+        let v2: RetagRequest = serde_json::from_str(
+            r#"{"path":"A/B/01.flac","energy":"Medium","tempo":"Mid","vocal":"Instrumental","familiarity":"Deep cut","occasions":["Studying","Rainy Day"],"song_year":1977,"ai_enriched":"v2"}"#
+        ).unwrap();
+        assert_eq!(v2.energy, Some(Some("Medium".into())));
+        assert_eq!(v2.song_year, Some(Some(1977)));
+        assert_eq!(v2.occasions, Some(vec!["Studying".into(), "Rainy Day".into()]));
     }
 }
