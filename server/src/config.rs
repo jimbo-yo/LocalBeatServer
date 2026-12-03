@@ -46,6 +46,10 @@ pub struct Config {
     /// disposable). Without it the playlist calls answer "not set up".
     #[serde(default)]
     pub playlists: Option<PathBuf>,
+    /// Where per-device Kept lists and status snapshots are stored, one JSON
+    /// file per device. Defaults to `<playlists>/../kept` when `playlists` is set.
+    #[serde(default)]
+    pub kept: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -114,6 +118,13 @@ impl Config {
         self.workers.unwrap_or_else(|| {
             std::thread::available_parallelism().map(|n| n.get().saturating_sub(1)).unwrap_or(1).max(1)
         })
+    }
+
+    /// Where per-device Kept lists live: explicit `kept`, else sibling `kept/` next to `playlists`.
+    pub fn kept_dir(&self) -> Option<PathBuf> {
+        self.kept
+            .clone()
+            .or_else(|| self.playlists.as_ref().and_then(|p| p.parent()).map(|p| p.join("kept")))
     }
 }
 

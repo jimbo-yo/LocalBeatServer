@@ -44,6 +44,7 @@ async fn serve(path: String) -> Result<()> {
     });
 
     // SIGHUP (systemctl reload): read the logins again.
+    #[cfg(unix)]
     tokio::spawn({
         let state = state.clone();
         async move {

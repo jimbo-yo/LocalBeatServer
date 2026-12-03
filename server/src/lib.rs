@@ -6,6 +6,8 @@
 pub mod clock;
 pub mod config;
 pub mod fmp4;
+pub mod index;
+pub mod kept;
 pub mod layout;
 pub mod library;
 pub mod logins;
@@ -18,6 +20,7 @@ pub mod stamp;
 pub mod status;
 pub mod subsonic;
 pub mod tags;
+pub mod wav;
 
 use anyhow::Result;
 use axum::Router;
@@ -34,6 +37,7 @@ pub struct AppState {
     /// [AppState::reload_logins].
     logins: RwLock<Arc<logins::Logins>>,
     pub playlists: playlists::Store,
+    pub kept: kept::Store,
     pub catalogue: RwLock<Arc<Catalogue>>,
     pub converter: Arc<opus::Converter>,
     converting: AtomicBool,
@@ -58,10 +62,12 @@ impl AppState {
         let logins = logins::Logins::new(config.logins(), config.users());
         tracing::info!("logins: {}", names(&logins));
         let playlists = playlists::Store::open(config.playlists.as_deref())?;
+        let kept = kept::Store::open(config.kept_dir().as_deref())?;
         Ok(Arc::new(AppState {
             layout,
             logins: RwLock::new(Arc::new(logins)),
             playlists,
+            kept,
             catalogue: RwLock::new(Arc::new(Catalogue::default())),
             converter,
             converting: AtomicBool::new(false),

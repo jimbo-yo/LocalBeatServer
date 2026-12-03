@@ -39,6 +39,20 @@ impl Logins {
         self.logins.iter().map(|l| l.name.as_str()).collect()
     }
 
+    /// True if `device` is a configured login.
+    pub fn has_device(&self, device: &str) -> bool {
+        self.logins.iter().any(|l| l.name == device)
+    }
+
+    /// Every login device belonging to `user`, in settings order.
+    pub fn devices_of(&self, user: &str) -> Vec<&str> {
+        self.logins
+            .iter()
+            .filter(|l| self.user_of(&l.name) == user)
+            .map(|l| l.name.as_str())
+            .collect()
+    }
+
     /// The user a device belongs to: from the users file, else the device is
     /// a user of its own.
     pub fn user_of(&self, device: &str) -> String {

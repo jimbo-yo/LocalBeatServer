@@ -177,7 +177,7 @@ check "  restored playlist matches" "$(cmp -s "$PLAYLISTS_DIR/rock.m3u" "$T/rest
 check "  restored users matches" "$(cmp -s "$USERS_FILE" "$T/restored$USERS_FILE" && echo yes || echo no)" "yes"
 check "  Removed/ was NOT backed up" "$([ ! -e "$T/restored$MUSIC_DIR/Removed" ] && echo yes || echo no)" "yes"
 
-# 10. Rclone drive config writer (mode 600, preserves other remotes)
+# 10. Rclone drive config writer (mode 600, preserves other remotes & client_id/secret) + rclone options
 python3 - "$D/localbeat-backup" "$RCLONE_CONF" <<'PY'
 import importlib.machinery, importlib.util, os, sys
 path, rclone_conf = sys.argv[1:3]
@@ -186,14 +186,22 @@ loader = importlib.machinery.SourceFileLoader("lb", path)
 spec = importlib.util.spec_from_loader("lb", loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
-mod.write_rclone_drive_conf("gdrive", '{"access_token":"tok1","token_type":"Bearer"}')
+mod.write_rclone_drive_conf("gdrive", '{"access_token":"tok1","token_type":"Bearer"}', client_id="cid-123", client_secret="csec-456")
 mod.write_rclone_drive_conf("other", '{"access_token":"tok2"}')
 mod.write_rclone_drive_conf("gdrive", '{"access_token":"tok3"}')
+mod.write_rclone_drive_conf("gdrive", None, client_id="cid-999", client_secret="csec-999")
+assert mod.rclone_restic_options({"REPO": "/tmp/local"}) == []
+opts = mod.rclone_restic_options({"REPO": "rclone:gdrive:LocalBeatBackup"})
+assert "rclone.connections=2" in opts, opts
+assert "rclone.timeout=5m" in opts, opts
+assert any("--tpslimit 4" in x and "--drive-pacer-min-sleep 100ms" in x for x in opts), opts
 PY
 check "rclone.conf mode is 600" "$(stat -c '%a' "$RCLONE_CONF")" "600"
 check "rclone.conf updated gdrive token" "$(grep -c 'tok3' "$RCLONE_CONF")" "1"
 check "rclone.conf kept other remote" "$(grep -c '^\[other\]$' "$RCLONE_CONF")" "1"
 check "rclone.conf replaced old gdrive token" "$(grep -c 'tok1' "$RCLONE_CONF")" "0"
+check "rclone.conf preserved/updated client_id" "$(grep -c '^client_id = cid-999$' "$RCLONE_CONF")" "1"
+check "rclone.conf preserved/updated client_secret" "$(grep -c '^client_secret = csec-999$' "$RCLONE_CONF")" "1"
 
 # Human-readable status smoke test
 B status >/dev/null

@@ -99,6 +99,8 @@ pub struct Catalogue {
     pub albums_by_name: Vec<String>,
     /// Song IDs sorted by title.
     pub songs_by_title: Vec<String>,
+    /// Pre-serialized catalogue index + ETag for `/rest/getLocalBeatIndex`.
+    pub index: crate::index::PrebuiltIndex,
 }
 
 /// Folds a name for grouping: case, curly vs straight quotes, runs of spaces.
@@ -371,7 +373,8 @@ fn build(mut songs: Vec<Song>, covers: &HashMap<PathBuf, PathBuf>) -> Catalogue 
         songs.into_iter().enumerate().filter(|(i, _)| kept.contains(i)).map(|(_, s)| (s.id.clone(), s)).collect();
     let mut songs_by_title: Vec<String> = songs.keys().cloned().collect();
     songs_by_title.sort_by_cached_key(|id| sort_key(&songs[id].title));
-    Catalogue { songs, albums, albums_by_name, songs_by_title }
+    let index = crate::index::build(&songs, &albums, &songs_by_title);
+    Catalogue { songs, albums, albums_by_name, songs_by_title, index }
 }
 
 /// A cover image: (bytes, MIME type).
