@@ -173,7 +173,7 @@ async fn form_post_and_extensions() {
     let s = common::server("pl-form");
     let ext = s.call("getOpenSubsonicExtensions").await.json();
     let names: Vec<&str> = ext["openSubsonicExtensions"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["formPost", "localbeatPlaylistSharing", "localbeatAiTags", "localbeatServerStatus", "localbeatFmp4"]);
+    assert_eq!(names, ["formPost", "localbeatPlaylistSharing", "localbeatAiTags", "localbeatServerStatus", "localbeatFmp4", "localbeatIndex", "localbeatWav", "localbeatKept"]);
 
     let all: Vec<String> = s.state.catalogue.read().unwrap().songs_by_title.clone();
     let body = format!("name={}&{}", encode("Everything & more"), all.iter().map(|id| format!("songId={id}")).collect::<Vec<_>>().join("&"));

@@ -188,6 +188,7 @@ fn the_server_agrees() {
         people: Some(s.d.paths.people_dir.clone()),
         users_file: Some(s.d.paths.users_file.clone()),
         playlists: None,
+        kept: None,
     };
     let logins = config.logins();
     let owners = config.users();
