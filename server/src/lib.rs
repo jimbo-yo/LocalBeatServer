@@ -6,8 +6,11 @@
 pub mod clock;
 pub mod config;
 pub mod fmp4;
+pub mod index;
+pub mod kept;
 pub mod layout;
 pub mod library;
+pub mod logins;
 pub mod opus;
 pub mod people;
 pub mod playlists;
@@ -17,12 +20,12 @@ pub mod stamp;
 pub mod status;
 pub mod subsonic;
 pub mod tags;
+pub mod wav;
 
 use anyhow::Result;
 use axum::Router;
 use axum::routing::get;
 use library::Catalogue;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -30,11 +33,11 @@ pub struct AppState {
     pub config: config::Config,
     /// The music folder and its library folders.
     pub layout: layout::Layout,
-    /// Who can log in; replaced by [AppState::reload_logins].
-    pub logins: RwLock<Arc<Vec<config::User>>>,
-    /// Device (login) → user, from the users file; reloaded with the logins.
-    pub users: RwLock<Arc<HashMap<String, String>>>,
+    /// Who can log in and whose devices they are; replaced as a whole by
+    /// [AppState::reload_logins].
+    logins: RwLock<Arc<logins::Logins>>,
     pub playlists: playlists::Store,
+    pub kept: kept::Store,
     pub catalogue: RwLock<Arc<Catalogue>>,
     pub converter: Arc<opus::Converter>,
     converting: AtomicBool,
@@ -56,15 +59,15 @@ impl AppState {
     pub fn new(config: config::Config) -> Result<Arc<AppState>> {
         let layout = config.layout()?;
         let converter = Arc::new(opus::Converter::new(&config.cache, config.workers())?);
-        let logins = config.logins();
+        let logins = logins::Logins::new(config.logins(), config.users());
         tracing::info!("logins: {}", names(&logins));
-        let users = config.users();
         let playlists = playlists::Store::open(config.playlists.as_deref())?;
+        let kept = kept::Store::open(config.kept_dir().as_deref())?;
         Ok(Arc::new(AppState {
             layout,
             logins: RwLock::new(Arc::new(logins)),
-            users: RwLock::new(Arc::new(users)),
             playlists,
+            kept,
             catalogue: RwLock::new(Arc::new(Catalogue::default())),
             converter,
             converting: AtomicBool::new(false),
@@ -85,33 +88,23 @@ impl AppState {
         *self.last_scan.read().unwrap()
     }
 
-    /// Reads the logins again (the people folder may have changed).
+    /// Reads the logins and the users file again (the people folder or the
+    /// users file may have changed), and swaps them in together.
     pub fn reload_logins(&self) {
-        let logins = self.config.logins();
+        let logins = logins::Logins::new(self.config.logins(), self.config.users());
         tracing::info!("logins reloaded: {}", names(&logins));
         *self.logins.write().unwrap() = Arc::new(logins);
-        *self.users.write().unwrap() = Arc::new(self.config.users());
     }
 
-    /// The user a device (login) belongs to: from the users file, else the
-    /// device is a user of its own.
-    pub fn user_of(&self, device: &str) -> String {
-        self.users.read().unwrap().get(device).cloned().unwrap_or_else(|| device.to_string())
-    }
-
-    /// Every user: those in the users file, and logins not in it. Sorted.
-    pub fn user_names(&self) -> Vec<String> {
-        let users = self.users.read().unwrap().clone();
-        let logins = self.logins.read().unwrap().clone();
-        config::user_names(&users, logins.iter().map(|l| l.name.as_str()))
+    /// The logins now: one snapshot, so a request sees one version of them.
+    pub fn logins(&self) -> Arc<logins::Logins> {
+        self.logins.read().unwrap().clone()
     }
 }
 
-fn names(logins: &[config::User]) -> String {
-    if logins.is_empty() {
-        return "none".into();
-    }
-    logins.iter().map(|u| u.name.as_str()).collect::<Vec<_>>().join(", ")
+fn names(logins: &logins::Logins) -> String {
+    let devices = logins.devices();
+    if devices.is_empty() { "none".into() } else { devices.join(", ") }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {

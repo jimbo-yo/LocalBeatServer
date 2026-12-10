@@ -1,13 +1,21 @@
-//! LocalBeat tags: the genres, moods and AI-enriched marker LocalBeat Studio
-//! writes into songs on the server (and the front cover), read and written
+//! LocalBeat tags: the genres, moods, v2 song-level attributes (energy, tempo,
+//! vocal, familiarity, occasions, song year), AI-enriched marker and front
+//! cover LocalBeat Studio writes into songs on the server, read and written
 //! here only. Each format's own tag is edited, so tags this server doesn't know
-//! (ACCURATERIP, CDTOC, ...) are kept.
+//! (ACCURATERIP, CDTOC, ORIGINALDATE, ...) are kept.
 //!
-//! Stored as: FLAC, Opus, Ogg Vorbis one GENRE / MOOD field per value; MP3
-//! TCON / TMOO with NUL between values; M4A `©gen` and a `MOOD` freeform atom
-//! with "; " between. The marker: a `LOCALBEAT_AI_ENRICHED` field, ID3 TXXX
-//! frame or freeform atom. lofty's generic tag drops it, so [`open`] reads
-//! each format's own tag and turns that same read into the generic one.
+//! Stored as:
+//! - FLAC, Opus, Ogg Vorbis: one GENRE / MOOD / LOCALBEAT_OCCASION field per
+//!   value; single Vorbis comments for LOCALBEAT_ENERGY, LOCALBEAT_TEMPO,
+//!   LOCALBEAT_VOCAL, LOCALBEAT_FAMILIARITY, LOCALBEAT_SONG_YEAR,
+//!   LOCALBEAT_AI_ENRICHED.
+//! - MP3 (ID3v2): TCON / TMOO (NUL-separated); TXXX frames for LOCALBEAT_*
+//!   (LOCALBEAT_OCCASION `; `-separated).
+//! - M4A (MP4): `©gen` (`; `-separated) and `com.apple.iTunes` freeform atoms
+//!   for MOOD and LOCALBEAT_* (multi-value `; `-separated).
+//!
+//! lofty's generic tag drops custom keys, so [`open`] reads each format's own
+//! tag and turns that same read into the generic one.
 
 use anyhow::{Context, Result, anyhow, bail};
 use lofty::TextEncoding;
@@ -26,32 +34,105 @@ use std::borrow::Cow;
 use std::path::Path;
 
 pub const AI_ENRICHED_KEY: &str = "LOCALBEAT_AI_ENRICHED";
+pub const ENERGY_KEY: &str = "LOCALBEAT_ENERGY";
+pub const TEMPO_KEY: &str = "LOCALBEAT_TEMPO";
+pub const VOCAL_KEY: &str = "LOCALBEAT_VOCAL";
+pub const FAMILIARITY_KEY: &str = "LOCALBEAT_FAMILIARITY";
+pub const OCCASION_KEY: &str = "LOCALBEAT_OCCASION";
+pub const SONG_YEAR_KEY: &str = "LOCALBEAT_SONG_YEAR";
 
-/// A song's LocalBeat tags.
-#[derive(Debug, Default, Clone, PartialEq)]
+/// A song's LocalBeat tags (v1 & v2).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Tags {
     pub genres: Vec<String>,
     pub moods: Vec<String>,
-    /// The AI-enriched marker (e.g. "v1").
+    pub energy: Option<String>,
+    pub tempo: Option<String>,
+    pub vocal: Option<String>,
+    pub familiarity: Option<String>,
+    pub occasions: Vec<String>,
+    pub song_year: Option<u16>,
+    /// The AI-enriched marker (e.g. "v1", "v2").
     pub ai_enriched: Option<String>,
 }
 
+/// Custom `LOCALBEAT_*` fields extracted from each format's native tag.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct CustomTags {
+    energy: Option<String>,
+    tempo: Option<String>,
+    vocal: Option<String>,
+    familiarity: Option<String>,
+    occasions: Vec<String>,
+    song_year: Option<u16>,
+    ai_enriched: Option<String>,
+}
+
 /// What [`write`] changes; `None` leaves a part as it is. An empty list
-/// removes genres or moods; `Some(None)` removes the marker.
+/// removes genres, moods, or occasions; `Some(None)` removes an optional field.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Change<'a> {
     pub genres: Option<&'a [String]>,
     pub moods: Option<&'a [String]>,
+    pub energy: Option<Option<&'a str>>,
+    pub tempo: Option<Option<&'a str>>,
+    pub vocal: Option<Option<&'a str>>,
+    pub familiarity: Option<Option<&'a str>>,
+    pub occasions: Option<&'a [String]>,
+    pub song_year: Option<Option<u16>>,
     pub ai_enriched: Option<Option<&'a str>>,
     /// A new front cover (image bytes and type).
     pub cover: Option<(&'a [u8], &'a MimeType)>,
+}
+
+impl Change<'_> {
+    fn has_tag_edits(&self) -> bool {
+        self.genres.is_some()
+            || self.moods.is_some()
+            || self.energy.is_some()
+            || self.tempo.is_some()
+            || self.vocal.is_some()
+            || self.familiarity.is_some()
+            || self.occasions.is_some()
+            || self.song_year.is_some()
+            || self.ai_enriched.is_some()
+    }
+}
+
+struct CleanChange {
+    genres: Option<Vec<String>>,
+    moods: Option<Vec<String>>,
+    energy: Option<Option<String>>,
+    tempo: Option<Option<String>>,
+    vocal: Option<Option<String>>,
+    familiarity: Option<Option<String>>,
+    occasions: Option<Vec<String>>,
+    song_year: Option<Option<u16>>,
+    ai_enriched: Option<Option<String>>,
+}
+
+impl CleanChange {
+    fn from(c: &Change<'_>) -> Self {
+        let opt_str = |o: Option<Option<&str>>| o.map(|inner| inner.and_then(nonempty));
+        CleanChange {
+            genres: c.genres.map(values),
+            moods: c.moods.map(values),
+            energy: opt_str(c.energy),
+            tempo: opt_str(c.tempo),
+            vocal: opt_str(c.vocal),
+            familiarity: opt_str(c.familiarity),
+            occasions: c.occasions.map(values),
+            song_year: c.song_year.map(|inner| inner.filter(|&y| (1000..=9999).contains(&y))),
+            ai_enriched: opt_str(c.ai_enriched),
+        }
+    }
 }
 
 /// Reads a song file once: lofty's file (properties and generic tag, for the
 /// scanner) and its LocalBeat tags. A damaged tag (an ID3 year "19__") is read
 /// again skipping what can't be read, rather than leave the song out.
 pub fn open(path: &Path) -> Result<(TaggedFile, Tags)> {
-    let (file, ai_enriched) = match read(path, ParseOptions::new()) {
+    let (file, custom) = match read(path, ParseOptions::new()) {
         Ok(r) => r,
         Err(e) => {
             let r = read(path, parse_relaxed()).map_err(|_| e)?;
@@ -61,40 +142,50 @@ pub fn open(path: &Path) -> Result<(TaggedFile, Tags)> {
     };
     let tag = file.primary_tag().or_else(|| file.first_tag());
     let get = |k: ItemKey| tag.map(|t| values(t.get_strings(k))).unwrap_or_default();
-    let tags = Tags { genres: get(ItemKey::Genre), moods: get(ItemKey::Mood), ai_enriched };
+    let tags = Tags {
+        genres: get(ItemKey::Genre),
+        moods: get(ItemKey::Mood),
+        energy: custom.energy,
+        tempo: custom.tempo,
+        vocal: custom.vocal,
+        familiarity: custom.familiarity,
+        occasions: custom.occasions,
+        song_year: custom.song_year,
+        ai_enriched: custom.ai_enriched,
+    };
     Ok((file, tags))
 }
 
-fn read(path: &Path, opts: ParseOptions) -> Result<(TaggedFile, Option<String>)> {
+fn read(path: &Path, opts: ParseOptions) -> Result<(TaggedFile, CustomTags)> {
     let probe = lofty::probe::Probe::open(path)?.guess_file_type()?;
     let mut f = std::fs::File::open(path)?;
     Ok(match probe.file_type() {
         Some(FileType::Flac) => {
             let x = FlacFile::read_from(&mut f, opts)?;
-            let m = x.vorbis_comments().and_then(marker_vorbis);
-            (x.into(), m)
+            let c = x.vorbis_comments().map(custom_vorbis).unwrap_or_default();
+            (x.into(), c)
         }
         Some(FileType::Vorbis) => {
             let x = VorbisFile::read_from(&mut f, opts)?;
-            let m = marker_vorbis(x.vorbis_comments());
-            (x.into(), m)
+            let c = custom_vorbis(x.vorbis_comments());
+            (x.into(), c)
         }
         Some(FileType::Opus) => {
             let x = OpusFile::read_from(&mut f, opts)?;
-            let m = marker_vorbis(x.vorbis_comments());
-            (x.into(), m)
+            let c = custom_vorbis(x.vorbis_comments());
+            (x.into(), c)
         }
         Some(FileType::Mpeg) => {
             let x = MpegFile::read_from(&mut f, opts)?;
-            let m = x.id3v2().and_then(marker_id3);
-            (x.into(), m)
+            let c = x.id3v2().map(custom_id3).unwrap_or_default();
+            (x.into(), c)
         }
         Some(FileType::Mp4) => {
             let x = Mp4File::read_from(&mut f, opts)?;
-            let m = x.ilst().and_then(marker_mp4);
-            (x.into(), m)
+            let c = x.ilst().map(custom_mp4).unwrap_or_default();
+            (x.into(), c)
         }
-        _ => (probe.options(opts).read()?, None),
+        _ => (probe.options(opts).read()?, CustomTags::default()),
     })
 }
 
@@ -103,22 +194,68 @@ fn nonempty(s: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
-fn marker_vorbis(vc: &VorbisComments) -> Option<String> {
-    vc.get(AI_ENRICHED_KEY).and_then(nonempty)
+fn parse_song_year(s: &str) -> Option<u16> {
+    s.trim().parse::<u16>().ok().filter(|&y| (1000..=9999).contains(&y))
 }
 
-fn marker_id3(id3: &Id3v2Tag) -> Option<String> {
-    id3.iter().find_map(|frame| match frame {
-        Frame::UserText(u) if u.description.eq_ignore_ascii_case(AI_ENRICHED_KEY) => nonempty(&u.content),
-        _ => None,
-    })
+fn custom_vorbis(vc: &VorbisComments) -> CustomTags {
+    CustomTags {
+        energy: vc.get(ENERGY_KEY).and_then(nonempty),
+        tempo: vc.get(TEMPO_KEY).and_then(nonempty),
+        vocal: vc.get(VOCAL_KEY).and_then(nonempty),
+        familiarity: vc.get(FAMILIARITY_KEY).and_then(nonempty),
+        occasions: values(vc.get_all(OCCASION_KEY)),
+        song_year: vc.get(SONG_YEAR_KEY).and_then(parse_song_year),
+        ai_enriched: vc.get(AI_ENRICHED_KEY).and_then(nonempty),
+    }
 }
 
-fn marker_mp4(ilst: &Ilst) -> Option<String> {
-    ilst.get(&mp4_freeform(AI_ENRICHED_KEY))?.data().find_map(|d| match d {
-        AtomData::UTF8(s) | AtomData::UTF16(s) => nonempty(s),
-        _ => None,
-    })
+fn id3_user_text(id3: &Id3v2Tag, key: &str) -> Vec<String> {
+    id3.iter()
+        .filter_map(|frame| match frame {
+            Frame::UserText(u) if u.description.eq_ignore_ascii_case(key) => nonempty(&u.content),
+            _ => None,
+        })
+        .collect()
+}
+
+fn custom_id3(id3: &Id3v2Tag) -> CustomTags {
+    let first = |k: &str| id3_user_text(id3, k).into_iter().next();
+    CustomTags {
+        energy: first(ENERGY_KEY),
+        tempo: first(TEMPO_KEY),
+        vocal: first(VOCAL_KEY),
+        familiarity: first(FAMILIARITY_KEY),
+        occasions: values(id3_user_text(id3, OCCASION_KEY)),
+        song_year: first(SONG_YEAR_KEY).as_deref().and_then(parse_song_year),
+        ai_enriched: first(AI_ENRICHED_KEY),
+    }
+}
+
+fn mp4_atom_strings(ilst: &Ilst, key: &'static str) -> Vec<String> {
+    ilst.get(&mp4_freeform(key))
+        .map(|a| {
+            a.data()
+                .filter_map(|d| match d {
+                    AtomData::UTF8(s) | AtomData::UTF16(s) => nonempty(s),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn custom_mp4(ilst: &Ilst) -> CustomTags {
+    let first = |k: &'static str| mp4_atom_strings(ilst, k).into_iter().next();
+    CustomTags {
+        energy: first(ENERGY_KEY),
+        tempo: first(TEMPO_KEY),
+        vocal: first(VOCAL_KEY),
+        familiarity: first(FAMILIARITY_KEY),
+        occasions: values(mp4_atom_strings(ilst, OCCASION_KEY)),
+        song_year: first(SONG_YEAR_KEY).as_deref().and_then(parse_song_year),
+        ai_enriched: first(AI_ENRICHED_KEY),
+    }
 }
 
 fn parse_relaxed() -> ParseOptions {
@@ -132,9 +269,9 @@ fn mp4_freeform(name: &'static str) -> AtomIdent<'static> {
     }
 }
 
-/// Genres or moods as LocalBeat reads and writes them: split on `;` and NUL
-/// (one value may hold several), trimmed, empty ones and repeats (ignoring
-/// case) dropped. Applied before writing too, so what's written reads back.
+/// Genres, moods, or occasions as LocalBeat reads and writes them: split on `;`
+/// and NUL (one value may hold several), trimmed, empty ones and repeats
+/// (ignoring case) dropped. Applied before writing too, so what's written reads back.
 pub fn values<S: AsRef<str>>(raw: impl IntoIterator<Item = S>) -> Vec<String> {
     let mut out = Vec::new();
     for s in raw {
@@ -158,7 +295,6 @@ fn make_front_picture(bytes: &[u8], mime: &MimeType) -> Picture {
 /// Writes the change into `path`'s own tag (other tags kept), keeping its
 /// modified second but moving it a millisecond (`crate::stamp::nudged`).
 pub fn write(path: &Path, change: &Change) -> Result<()> {
-    let Change { genres, moods, ai_enriched, cover } = *change;
     let orig_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let probe = lofty::probe::Probe::open(path)
         .with_context(|| format!("opening {}", path.display()))?
@@ -166,10 +302,8 @@ pub fn write(path: &Path, change: &Change) -> Result<()> {
         .with_context(|| format!("detecting format of {}", path.display()))?;
     let ft = probe.file_type().ok_or_else(|| anyhow!("unsupported audio format: {}", path.display()))?;
 
-    let clean = |xs: Option<&[String]>| xs.map(values);
-    let gs = clean(genres);
-    let ms = clean(moods);
-    let marker = ai_enriched.map(|o| o.map(str::trim).filter(|s| !s.is_empty()));
+    let clean = CleanChange::from(change);
+    let cover = change.cover;
 
     match ft {
         FileType::Flac => {
@@ -178,11 +312,11 @@ pub fn write(path: &Path, change: &Change) -> Result<()> {
                 lofty::flac::FlacFile::read_from(&mut f, parse_relaxed())
                     .with_context(|| format!("reading FLAC {}", path.display()))?
             };
-            if gs.is_some() || ms.is_some() || marker.is_some() {
+            if change.has_tag_edits() {
                 if flac.vorbis_comments().is_none() {
                     flac.set_vorbis_comments(VorbisComments::new());
                 }
-                edit_vorbis(flac.vorbis_comments_mut().unwrap(), gs.as_deref(), ms.as_deref(), marker);
+                edit_vorbis(flac.vorbis_comments_mut().unwrap(), &clean);
             }
             if let Some((bytes, mime)) = cover {
                 let pic = make_front_picture(bytes, mime);
@@ -199,7 +333,7 @@ pub fn write(path: &Path, change: &Change) -> Result<()> {
                 VorbisFile::read_from(&mut f, parse_relaxed())
                     .with_context(|| format!("reading Ogg Vorbis {}", path.display()))?
             };
-            edit_vorbis(v.vorbis_comments_mut(), gs.as_deref(), ms.as_deref(), marker);
+            edit_vorbis(v.vorbis_comments_mut(), &clean);
             if let Some((bytes, mime)) = cover {
                 let pic = make_front_picture(bytes, mime);
                 let _ = v.vorbis_comments_mut().remove_picture_type(PictureType::CoverFront);
@@ -216,7 +350,7 @@ pub fn write(path: &Path, change: &Change) -> Result<()> {
                 OpusFile::read_from(&mut f, parse_relaxed())
                     .with_context(|| format!("reading Opus {}", path.display()))?
             };
-            edit_vorbis(o.vorbis_comments_mut(), gs.as_deref(), ms.as_deref(), marker);
+            edit_vorbis(o.vorbis_comments_mut(), &clean);
             if let Some((bytes, mime)) = cover {
                 let pic = make_front_picture(bytes, mime);
                 let _ = o.vorbis_comments_mut().remove_picture_type(PictureType::CoverFront);
@@ -238,7 +372,7 @@ pub fn write(path: &Path, change: &Change) -> Result<()> {
             }
             let id3 = mpeg.id3v2_mut().unwrap();
             fix_id3_languages_in_place(id3);
-            edit_id3(id3, gs.as_deref(), ms.as_deref(), marker);
+            edit_id3(id3, &clean);
             if let Some((bytes, mime)) = cover {
                 let pic = make_front_picture(bytes, mime);
                 id3.retain(|f| !matches!(f, Frame::Picture(p) if p.picture.pic_type() == PictureType::CoverFront));
@@ -260,7 +394,7 @@ pub fn write(path: &Path, change: &Change) -> Result<()> {
                 mp4.set_ilst(Ilst::new());
             }
             let ilst = mp4.ilst_mut().unwrap();
-            edit_mp4(ilst, gs.as_deref(), ms.as_deref(), marker);
+            edit_mp4(ilst, &clean);
             if let Some((bytes, mime)) = cover {
                 let pic = make_front_picture(bytes, mime);
                 let covr = AtomIdent::Fourcc(*b"covr");
@@ -281,76 +415,111 @@ pub fn write(path: &Path, change: &Change) -> Result<()> {
     Ok(())
 }
 
-fn edit_vorbis(vc: &mut VorbisComments, genres: Option<&[String]>, moods: Option<&[String]>, marker: Option<Option<&str>>) {
-    if let Some(gs) = genres {
+fn set_vorbis_opt(vc: &mut VorbisComments, key: &str, val: Option<&Option<String>>) {
+    if let Some(opt) = val {
+        let _ = vc.remove(key);
+        if let Some(v) = opt {
+            vc.insert(key.to_string(), v.clone());
+        }
+    }
+}
+
+fn edit_vorbis(vc: &mut VorbisComments, c: &CleanChange) {
+    if let Some(gs) = &c.genres {
         let _ = vc.remove("GENRE");
         for g in gs {
             vc.push("GENRE".to_string(), g.clone());
         }
     }
-    if let Some(ms) = moods {
+    if let Some(ms) = &c.moods {
         let _ = vc.remove("MOOD");
         for m in ms {
             vc.push("MOOD".to_string(), m.clone());
         }
     }
-    if let Some(m) = marker {
-        let _ = vc.remove(AI_ENRICHED_KEY);
-        if let Some(val) = m {
-            vc.insert(AI_ENRICHED_KEY.to_string(), val.to_string());
+    set_vorbis_opt(vc, ENERGY_KEY, c.energy.as_ref());
+    set_vorbis_opt(vc, TEMPO_KEY, c.tempo.as_ref());
+    set_vorbis_opt(vc, VOCAL_KEY, c.vocal.as_ref());
+    set_vorbis_opt(vc, FAMILIARITY_KEY, c.familiarity.as_ref());
+    if let Some(os) = &c.occasions {
+        let _ = vc.remove(OCCASION_KEY);
+        for o in os {
+            vc.push(OCCASION_KEY.to_string(), o.clone());
+        }
+    }
+    let year_opt = c.song_year.map(|o| o.map(|y| y.to_string()));
+    set_vorbis_opt(vc, SONG_YEAR_KEY, year_opt.as_ref());
+    set_vorbis_opt(vc, AI_ENRICHED_KEY, c.ai_enriched.as_ref());
+}
+
+fn set_id3_user_text(id3: &mut Id3v2Tag, key: &str, val: Option<&Option<String>>) {
+    if let Some(opt) = val {
+        id3.retain(|f| !matches!(f, Frame::UserText(u) if u.description.eq_ignore_ascii_case(key)));
+        if let Some(v) = opt {
+            id3.insert(Frame::UserText(ExtendedTextFrame::new(
+                TextEncoding::UTF8,
+                key.to_string(),
+                v.clone(),
+            )));
         }
     }
 }
 
-fn edit_id3(id3: &mut Id3v2Tag, genres: Option<&[String]>, moods: Option<&[String]>, marker: Option<Option<&str>>) {
-    if let Some(gs) = genres {
+fn edit_id3(id3: &mut Id3v2Tag, c: &CleanChange) {
+    if let Some(gs) = &c.genres {
         let genre_id = FrameId::Valid(Cow::Borrowed("TCON"));
         let _ = id3.remove(&genre_id);
         if !gs.is_empty() {
             id3.insert(Frame::Text(TextInformationFrame::new(genre_id, TextEncoding::UTF8, gs.join("\0"))));
         }
     }
-    if let Some(ms) = moods {
+    if let Some(ms) = &c.moods {
         let mood_id = FrameId::Valid(Cow::Borrowed("TMOO"));
         let _ = id3.remove(&mood_id);
         if !ms.is_empty() {
             id3.insert(Frame::Text(TextInformationFrame::new(mood_id, TextEncoding::UTF8, ms.join("\0"))));
         }
     }
-    if let Some(m) = marker {
-        id3.retain(|f| !matches!(f, Frame::UserText(u) if u.description.eq_ignore_ascii_case(AI_ENRICHED_KEY)));
-        if let Some(val) = m {
-            id3.insert(Frame::UserText(ExtendedTextFrame::new(
-                TextEncoding::UTF8,
-                AI_ENRICHED_KEY.to_string(),
-                val.to_string(),
-            )));
+    set_id3_user_text(id3, ENERGY_KEY, c.energy.as_ref());
+    set_id3_user_text(id3, TEMPO_KEY, c.tempo.as_ref());
+    set_id3_user_text(id3, VOCAL_KEY, c.vocal.as_ref());
+    set_id3_user_text(id3, FAMILIARITY_KEY, c.familiarity.as_ref());
+    let occ_opt = c.occasions.as_ref().map(|os| (!os.is_empty()).then(|| os.join("; ")));
+    set_id3_user_text(id3, OCCASION_KEY, occ_opt.as_ref());
+    let year_opt = c.song_year.map(|o| o.map(|y| y.to_string()));
+    set_id3_user_text(id3, SONG_YEAR_KEY, year_opt.as_ref());
+    set_id3_user_text(id3, AI_ENRICHED_KEY, c.ai_enriched.as_ref());
+}
+
+fn set_mp4_opt(ilst: &mut Ilst, key: &'static str, val: Option<&Option<String>>) {
+    if let Some(opt) = val {
+        let ident = mp4_freeform(key);
+        let _ = ilst.remove(&ident);
+        if let Some(v) = opt {
+            ilst.replace_atom(Atom::new(ident, AtomData::UTF8(v.clone())));
         }
     }
 }
 
-fn edit_mp4(ilst: &mut Ilst, genres: Option<&[String]>, moods: Option<&[String]>, marker: Option<Option<&str>>) {
-    if let Some(gs) = genres {
+fn edit_mp4(ilst: &mut Ilst, c: &CleanChange) {
+    if let Some(gs) = &c.genres {
         if gs.is_empty() {
             ilst.remove_genre();
         } else {
             ilst.set_genre(gs.join("; "));
         }
     }
-    if let Some(ms) = moods {
-        let mood_ident = mp4_freeform("MOOD");
-        let _ = ilst.remove(&mood_ident);
-        if !ms.is_empty() {
-            ilst.replace_atom(Atom::new(mood_ident, AtomData::UTF8(ms.join("; "))));
-        }
-    }
-    if let Some(m) = marker {
-        let ai_ident = mp4_freeform(AI_ENRICHED_KEY);
-        let _ = ilst.remove(&ai_ident);
-        if let Some(val) = m {
-            ilst.replace_atom(Atom::new(ai_ident, AtomData::UTF8(val.to_string())));
-        }
-    }
+    let mood_opt = c.moods.as_ref().map(|ms| (!ms.is_empty()).then(|| ms.join("; ")));
+    set_mp4_opt(ilst, "MOOD", mood_opt.as_ref());
+    set_mp4_opt(ilst, ENERGY_KEY, c.energy.as_ref());
+    set_mp4_opt(ilst, TEMPO_KEY, c.tempo.as_ref());
+    set_mp4_opt(ilst, VOCAL_KEY, c.vocal.as_ref());
+    set_mp4_opt(ilst, FAMILIARITY_KEY, c.familiarity.as_ref());
+    let occ_opt = c.occasions.as_ref().map(|os| (!os.is_empty()).then(|| os.join("; ")));
+    set_mp4_opt(ilst, OCCASION_KEY, occ_opt.as_ref());
+    let year_opt = c.song_year.map(|o| o.map(|y| y.to_string()));
+    set_mp4_opt(ilst, SONG_YEAR_KEY, year_opt.as_ref());
+    set_mp4_opt(ilst, AI_ENRICHED_KEY, c.ai_enriched.as_ref());
 }
 
 fn fix_id3_languages_in_place(id3: &mut Id3v2Tag) {
@@ -409,7 +578,6 @@ fn save_id3_mp3(id3: &Id3v2Tag, path: &Path) -> Result<()> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,8 +591,6 @@ mod tests {
     fn retag_handles_zero_padded_mp3() {
         let dir = tempfile::tempdir().unwrap();
         let mp3 = dir.path().join("padded.mp3");
-        // Build an ID3v2.4 header + 512 bytes of zero padding + fake MPEG audio bytes
-        // (reproduces old MP3s where lofty's content-only sniffer fails on save_to_path).
         let mut init_tag = Id3v2Tag::new();
         init_tag.insert(Frame::Text(TextInformationFrame::new(
             FrameId::Valid(Cow::Borrowed("TIT2")),
@@ -433,22 +599,45 @@ mod tests {
         )));
         let mut bytes = Vec::new();
         init_tag.dump_to(&mut bytes, WriteOptions::default()).unwrap();
-        // Valid 128 kbps / 44.1 kHz MPEG1 Layer 3 frame is 417 bytes; put 512 bytes of
-        // zero padding ahead of it so lofty's content-only sniffer fails on save_to_path.
         let mut frame = vec![0xFF, 0xFB, 0x90, 0x00];
         frame.resize(417, 0xAA);
         let audio = [vec![0u8; 512], frame.clone(), frame].concat();
         bytes.extend_from_slice(&audio);
         std::fs::write(&mp3, &bytes).unwrap();
 
-        let genres = vec!["Soundtrack & Stage".to_string(), "Musical Theatre".to_string()];
+        let genres = vec!["Soundtracks & Stage".to_string(), "Musical Theatre".to_string()];
         let moods = vec!["Playful".to_string(), "Upbeat".to_string()];
-        write(&mp3, &Change { genres: Some(&genres), moods: Some(&moods), ai_enriched: Some(Some("v1")), cover: None }).unwrap();
+        let occasions = vec!["Children's Gathering".to_string(), "Road Trip".to_string()];
+        write(
+            &mp3,
+            &Change {
+                genres: Some(&genres),
+                moods: Some(&moods),
+                energy: Some(Some("High")),
+                tempo: Some(Some("Fast")),
+                vocal: Some(Some("Vocal")),
+                familiarity: Some(Some("Album cut")),
+                occasions: Some(&occasions),
+                song_year: Some(Some(2001)),
+                ai_enriched: Some(Some("v2")),
+                cover: None,
+            },
+        )
+        .unwrap();
 
         let after = std::fs::read(&mp3).unwrap();
         assert!(after.ends_with(&audio), "audio bytes preserved verbatim");
-        let mut f = std::fs::File::open(&mp3).unwrap();
-        assert_eq!(MpegFile::read_from(&mut f, parse_relaxed()).unwrap().id3v2().and_then(marker_id3).as_deref(), Some("v1"));
+        let (_, got) = open(&mp3).unwrap();
+        assert_eq!(got.genres, genres);
+        assert_eq!(got.moods, moods);
+        assert_eq!(got.energy.as_deref(), Some("High"));
+        assert_eq!(got.tempo.as_deref(), Some("Fast"));
+        assert_eq!(got.vocal.as_deref(), Some("Vocal"));
+        assert_eq!(got.familiarity.as_deref(), Some("Album cut"));
+        assert_eq!(got.occasions, occasions);
+        assert_eq!(got.song_year, Some(2001));
+        assert_eq!(got.ai_enriched.as_deref(), Some("v2"));
+
         let mut f = std::fs::File::open(&mp3).unwrap();
         let parsed = MpegFile::read_from(&mut f, parse_relaxed()).unwrap();
         let id3 = parsed.id3v2().unwrap();
@@ -457,5 +646,4 @@ mod tests {
             Some("Going Through the Motions")
         );
     }
-
 }

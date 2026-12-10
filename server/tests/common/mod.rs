@@ -69,10 +69,14 @@ pub fn server_with(root: &Path, name: &str, change: impl FnOnce(&mut Config)) ->
         people: None,
         users_file: None,
         playlists: None,
+        kept: None,
     };
     change(&mut config);
     if config.playlists.is_none() {
         config.playlists = Some(scratch(&format!("{name}-playlists")));
+    }
+    if config.kept.is_none() {
+        config.kept = Some(scratch(&format!("{name}-kept")));
     }
     let state = AppState::new(config).unwrap();
     let cat = library::scan(&state.layout, None);

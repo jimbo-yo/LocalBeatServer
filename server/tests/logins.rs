@@ -54,7 +54,7 @@ async fn people_folder_add_and_revoke() {
     assert!(!can_log_in(&app, "shorty", "too-short").await);
     assert!(can_log_in(&app, USER, PASSWORD).await);
     assert!(!can_log_in(&app, USER, BOB).await);
-    let names: Vec<String> = state.logins.read().unwrap().iter().map(|u| u.name.clone()).collect();
+    let names: Vec<String> = state.logins().devices().into_iter().map(String::from).collect();
     assert_eq!(names, [USER, "alice"]);
 
     // Adding someone takes effect on reload, not before.
@@ -120,4 +120,30 @@ fn settings_music_folder() {
     assert!(load("odd.toml", "libraries = [\"/home/me/Songs\"]").is_err());
     assert!(load("split.toml", "libraries = [\"/a/FLAC\", \"/b/Miscellaneous\"]").is_err());
     assert!(load("both.toml", "music = \"/srv/music\"\nlibraries = [\"/srv/music/FLAC\"]").is_err());
+}
+
+/// A device added for jim and the users file changed, then one reload: its
+/// very first call is already jim's (logins and users file swap together).
+#[tokio::test]
+async fn reload_brings_device_and_owner_together() {
+    use tower::ServiceExt;
+    let dir = common::scratch("logins-together");
+    let users = common::scratch("logins-together-users").join("users");
+    std::fs::write(&users, "jim: old-phone\n").unwrap();
+    let mut c = config(Some(&dir));
+    c.users_file = Some(users.clone());
+    c.playlists = Some(common::scratch("logins-together-playlists"));
+    let state = AppState::new(c).unwrap();
+    let app = router(state.clone());
+
+    std::fs::write(dir.join("new-phone"), ALICE).unwrap();
+    std::fs::write(&users, "jim: old-phone new-phone\n").unwrap();
+    state.reload_logins();
+    let salt = "5a1t";
+    let token = hex::encode(Md5::digest(format!("{ALICE}{salt}").as_bytes()));
+    let uri = format!("/rest/createPlaylist?name=First&u=new-phone&t={token}&s={salt}&v=1.16.1&c=t&f=json");
+    let res = app.oneshot(axum::http::Request::get(uri).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(v["subsonic-response"]["playlist"]["owner"], "jim", "{v}");
+    assert_eq!(state.logins().user_names(), ["jim", USER]);
 }

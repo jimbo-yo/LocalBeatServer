@@ -59,6 +59,9 @@ NO_SYSTEMD = bool(os.environ.get("NO_SYSTEMD", ""))
 DEFAULT_LIMIT_UPLOAD_KBS = 8000
 DEFAULT_SEED_BATCH_GB = 35.0
 DEFAULT_PACK_SIZE_MB = 64
+DEFAULT_RCLONE_CONNECTIONS = 2
+DEFAULT_RCLONE_TPSLIMIT = 4
+DEFAULT_RCLONE_TIMEOUT = "5m"
 KEEP_DAILY = 7
 KEEP_WEEKLY = 4
 KEEP_MONTHLY = 6
@@ -120,6 +123,9 @@ def load_conf():
         "LIMIT_UPLOAD_KBS": str(DEFAULT_LIMIT_UPLOAD_KBS),
         "SEED_BATCH_GB": str(DEFAULT_SEED_BATCH_GB),
         "PACK_SIZE_MB": str(DEFAULT_PACK_SIZE_MB),
+        "RCLONE_CONNECTIONS": str(DEFAULT_RCLONE_CONNECTIONS),
+        "RCLONE_TPSLIMIT": str(DEFAULT_RCLONE_TPSLIMIT),
+        "RCLONE_TIMEOUT": DEFAULT_RCLONE_TIMEOUT,
         "PAUSED": "0",
     }
     with open(BACKUP_CONF, "r", encoding="utf-8") as f:
@@ -143,6 +149,9 @@ def save_conf(conf):
         f"LIMIT_UPLOAD_KBS={conf.get('LIMIT_UPLOAD_KBS', DEFAULT_LIMIT_UPLOAD_KBS)}",
         f"SEED_BATCH_GB={conf.get('SEED_BATCH_GB', DEFAULT_SEED_BATCH_GB)}",
         f"PACK_SIZE_MB={conf.get('PACK_SIZE_MB', DEFAULT_PACK_SIZE_MB)}",
+        f"RCLONE_CONNECTIONS={conf.get('RCLONE_CONNECTIONS', DEFAULT_RCLONE_CONNECTIONS)}",
+        f"RCLONE_TPSLIMIT={conf.get('RCLONE_TPSLIMIT', DEFAULT_RCLONE_TPSLIMIT)}",
+        f"RCLONE_TIMEOUT={conf.get('RCLONE_TIMEOUT', DEFAULT_RCLONE_TIMEOUT)}",
         f"PAUSED={conf.get('PAUSED', '0')}",
         "",
     ]
@@ -192,8 +201,29 @@ def restic_env(conf):
     return env
 
 
+def rclone_restic_options(conf):
+    """Return restic -o flags that throttle rclone (especially Google Drive)."""
+    repo = conf.get("REPO", "")
+    if not repo.startswith("rclone:"):
+        return []
+    opts = []
+    conns = conf_int(conf, "RCLONE_CONNECTIONS", DEFAULT_RCLONE_CONNECTIONS)
+    if conns > 0:
+        opts += ["-o", f"rclone.connections={conns}"]
+    timeout = str(conf.get("RCLONE_TIMEOUT", DEFAULT_RCLONE_TIMEOUT)).strip()
+    if timeout:
+        opts += ["-o", f"rclone.timeout={timeout}"]
+    tps = conf_int(conf, "RCLONE_TPSLIMIT", DEFAULT_RCLONE_TPSLIMIT)
+    rclone_args = ["serve", "restic", "--stdio", "--b2-hard-delete"]
+    if tps > 0:
+        rclone_args += ["--tpslimit", str(tps), "--tpslimit-burst", str(tps)]
+    rclone_args += ["--drive-pacer-min-sleep", "100ms", "--drive-chunk-size", "64M"]
+    opts += ["-o", f"rclone.args={' '.join(rclone_args)}"]
+    return opts
+
+
 def run_restic(conf, args, capture=True, check=False):
-    cmd = [RESTIC_BIN] + list(args)
+    cmd = [RESTIC_BIN] + rclone_restic_options(conf) + list(args)
     env = restic_env(conf)
     if capture:
         res = subprocess.run(cmd, env=env, text=True, capture_output=True)
@@ -382,17 +412,11 @@ def parse_rclone_remote(repo):
     return remote
 
 
-def write_rclone_drive_conf(remote, token_json):
-    # Validate JSON token so typos fail fast.
-    try:
-        parsed = json.loads(token_json)
-        if not isinstance(parsed, dict):
-            raise ValueError("token must be a JSON object")
-        compact = json.dumps(parsed, separators=(",", ":"))
-    except ValueError as e:
-        die(f"invalid rclone token JSON: {e}")
-
+def write_rclone_drive_conf(remote, token_json=None, client_id=None, client_secret=None):
     existing_blocks = []
+    prev_client_id = None
+    prev_client_secret = None
+    prev_token = None
     if os.path.isfile(RCLONE_CONF):
         with open(RCLONE_CONF, "r", encoding="utf-8") as f:
             cur_name = None
@@ -409,14 +433,47 @@ def write_rclone_drive_conf(remote, token_json):
             if cur_name is not None:
                 existing_blocks.append((cur_name, cur_lines))
 
+    for name, lines in existing_blocks:
+        if name == remote:
+            for raw in lines:
+                s = raw.strip()
+                if "=" in s and not s.startswith("#"):
+                    k, v = [p.strip() for p in s.split("=", 1)]
+                    if k == "client_id" and v:
+                        prev_client_id = v
+                    elif k == "client_secret" and v:
+                        prev_client_secret = v
+                    elif k == "token" and v:
+                        prev_token = v
+
+    raw_token = token_json if token_json is not None else prev_token
+    if not raw_token:
+        die(f"missing rclone token for remote '{remote}'")
+
+    # Validate JSON token so typos fail fast.
+    try:
+        parsed = json.loads(raw_token)
+        if not isinstance(parsed, dict):
+            raise ValueError("token must be a JSON object")
+        compact = json.dumps(parsed, separators=(",", ":"))
+    except ValueError as e:
+        die(f"invalid rclone token JSON: {e}")
+
+    cid = (client_id.strip() if client_id else prev_client_id)
+    csec = (client_secret.strip() if client_secret else prev_client_secret)
+
     kept = ["".join(lines).rstrip("\n") for name, lines in existing_blocks if name != remote]
-    new_block = "\n".join([
+    block_lines = [
         f"[{remote}]",
         "type = drive",
         "scope = drive",
-        f"token = {compact}",
-    ])
-    kept.append(new_block)
+    ]
+    if cid:
+        block_lines.append(f"client_id = {cid}")
+    if csec:
+        block_lines.append(f"client_secret = {csec}")
+    block_lines.append(f"token = {compact}")
+    kept.append("\n".join(block_lines))
     atomic_write(RCLONE_CONF, "\n\n".join(kept) + "\n", mode=0o600)
 
 
@@ -510,8 +567,13 @@ def cmd_init(args):
         if not token and not os.path.isfile(RCLONE_CONF) and sys.stdin.isatty():
             print(f"Paste the rclone JSON token for remote '{remote}' (from `rclone authorize \"drive\"`):")
             token = input("Token JSON: ").strip()
-        if token:
-            write_rclone_drive_conf(remote, token)
+        if token or args.rclone_client_id or args.rclone_client_secret:
+            write_rclone_drive_conf(
+                remote,
+                token,
+                client_id=args.rclone_client_id,
+                client_secret=args.rclone_client_secret,
+            )
             log(f"wrote rclone remote [{remote}] to {RCLONE_CONF}")
 
     generated_pw = None
@@ -662,10 +724,12 @@ def cmd_run(args):
         duration = round(time.monotonic() - t0, 2)
 
         if res.returncode != 0:
-            err = (res.stderr or res.stdout or f"restic exited {res.returncode}").strip()
-            # Keep last error concise (last 500 chars)
-            if len(err) > 500:
-                err = err[-500:]
+            full_err = (res.stderr or res.stdout or f"restic exited {res.returncode}").strip()
+            if full_err:
+                for line in full_err.splitlines():
+                    log(f"restic: {line}")
+            # Keep last error in status JSON concise (last 500 chars)
+            err = full_err[-500:] if len(full_err) > 500 else full_err
             st = base_status(conf, read_json(BACKUP_STATUS_FILE))
             st["running"] = False
             st["last_run_at"] = utc_now()
@@ -750,7 +814,11 @@ def cmd_check(args):
             restic_args.append(f"--read-data-subset={subset}")
         res = run_restic(conf, restic_args)
         ok = (res.returncode == 0)
-        err = None if ok else (res.stderr or res.stdout or f"exit {res.returncode}").strip()[-500:]
+        full_err = None if ok else (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        if full_err:
+            for line in full_err.splitlines():
+                log(f"restic: {line}")
+        err = None if full_err is None else (full_err[-500:] if len(full_err) > 500 else full_err)
 
         st = base_status(conf, read_json(BACKUP_STATUS_FILE))
         st["last_check_at"] = utc_now()
@@ -856,6 +924,8 @@ def build_parser():
     p_init.add_argument("--password", default=None, help="Explicit Restic repository password")
     p_init.add_argument("--password-file", default=None, help="Read Restic repository password from file")
     p_init.add_argument("--rclone-token", default=None, help="Rclone OAuth JSON token (from `rclone authorize \"drive\"`)")
+    p_init.add_argument("--rclone-client-id", default=None, help="Google Cloud OAuth client_id for rclone Drive remote")
+    p_init.add_argument("--rclone-client-secret", default=None, help="Google Cloud OAuth client_secret for rclone Drive remote")
     p_init.add_argument("--limit-upload-kbs", type=int, default=DEFAULT_LIMIT_UPLOAD_KBS, help="Upload bandwidth limit in KB/s (0 = unlimited)")
     p_init.add_argument("--seed-batch-gb", type=float, default=DEFAULT_SEED_BATCH_GB, help="Target GB per initial seeding batch")
     p_init.add_argument("--pack-size-mb", type=int, default=DEFAULT_PACK_SIZE_MB, help="Restic pack size in MiB")
