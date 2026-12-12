@@ -48,6 +48,32 @@ impl Paths {
             users_file: var("USERS_FILE", "/etc/localbeat/users"),
         }
     }
+
+    pub fn dropin_dir(&self) -> Option<PathBuf> {
+        wg::dropin_dir(&self.wg_conf)
+    }
+
+    pub fn dropin_active(&self) -> bool {
+        self.dropin_dir().is_some_and(|d| d.join("10-localbeat.conf").is_file())
+    }
+
+    pub fn peer_conf_path(&self) -> PathBuf {
+        if self.dropin_active() {
+            if let Some(dir) = self.dropin_dir() {
+                return dir.join("10-localbeat.conf");
+            }
+        }
+        self.wg_conf.clone()
+    }
+
+    pub fn interface_conf_path(&self) -> PathBuf {
+        if self.dropin_active() {
+            if let Some(dir) = self.dropin_dir() {
+                return dir.join("00-interface.conf");
+            }
+        }
+        self.wg_conf.clone()
+    }
 }
 
 /// What to add.
@@ -199,18 +225,52 @@ fn valid_bootstrap_id(id: &str) -> bool {
 
 impl<S: System> Devices<S> {
     fn conf(&self) -> Result<String> {
-        std::fs::read_to_string(&self.paths.wg_conf)
-            .with_context(|| format!("{} not found: run host/setup.sh first", self.paths.wg_conf.display()))
+        let path = self.paths.peer_conf_path();
+        std::fs::read_to_string(&path)
+            .with_context(|| format!("{} not found: run host/setup.sh first", path.display()))
     }
 
     fn write_conf(&self, text: &str) -> Result<()> {
-        write_file(&self.paths.wg_conf, text, |_| Ok(()))?;
+        write_file(&self.paths.peer_conf_path(), text, |_| Ok(()))?;
         self.sys.sync_wg()
     }
 
     fn server_key(&self, conf: &str) -> Result<String> {
+        if self.paths.dropin_active() {
+            let iface_path = self.paths.interface_conf_path();
+            let iface_conf = std::fs::read_to_string(&iface_path)
+                .with_context(|| format!("{} not found", iface_path.display()))?;
+            let private = wg::server_private_key(&iface_conf)
+                .with_context(|| format!("{} has no PrivateKey", iface_path.display()))?;
+            return self.sys.pubkey(private);
+        }
         let private = wg::server_private_key(conf).context("wg0.conf has no PrivateKey")?;
         self.sys.pubkey(private)
+    }
+
+    fn key_in_use_anywhere(&self, conf: &str, key: &str) -> Result<bool> {
+        if wg::key_in_use(conf, key) {
+            return Ok(true);
+        }
+        if self.paths.dropin_active() {
+            if let Some(dir) = self.paths.dropin_dir() {
+                for entry in std::fs::read_dir(&dir).with_context(|| dir.display().to_string())? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with('.') || !name.ends_with(".conf") || !path.is_file() {
+                        continue;
+                    }
+                    let text = std::fs::read_to_string(&path)
+                        .with_context(|| path.display().to_string())?;
+                    if wg::key_in_use(&text, key) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn has_login(&self, name: &str) -> bool {
@@ -308,7 +368,7 @@ impl<S: System> Devices<S> {
             if !wg::is_key(key) {
                 bail!("not a WireGuard public key");
             }
-            if wg::key_in_use(&conf, key) {
+            if self.key_in_use_anywhere(&conf, key)? {
                 bail!("that WireGuard key is already in use");
             }
         }

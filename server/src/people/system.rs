@@ -94,6 +94,17 @@ impl System for Real {
         if !self.sync || run(Command::new("ip").args(["link", "show", "wg0"]), None).is_err() {
             return Ok(());
         }
+        let sync_cmd = std::env::var_os("WG_SYNC_CMD")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/usr/local/sbin/wg0-sync"));
+        let wg_conf = std::env::var_os("WG_CONF")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/etc/wireguard/wg0.conf"));
+        if sync_cmd.is_file()
+            && super::wg::dropin_dir(&wg_conf).is_some_and(|d| d.join("10-localbeat.conf").is_file())
+        {
+            return run(&mut Command::new(&sync_cmd), None).map(|_| ());
+        }
         run(Command::new("bash").args(["-c", "wg syncconf wg0 <(wg-quick strip wg0)"]), None).map(|_| ())
     }
 

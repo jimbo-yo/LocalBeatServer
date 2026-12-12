@@ -3,6 +3,14 @@
 //! per bootstrap tunnel after `# bootstrap: ID`.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// Sibling drop-in directory for `wg0.conf` (e.g. `/etc/wireguard/wg0.d`).
+pub fn dropin_dir(wg_conf: &Path) -> Option<PathBuf> {
+    let parent = wg_conf.parent()?;
+    let stem = wg_conf.file_stem()?.to_string_lossy();
+    Some(parent.join(format!("{stem}.d")))
+}
 
 /// `key = value` with any spacing round the `=`.
 fn setting<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -90,7 +98,7 @@ pub fn drop_block(conf: &str, marker: &str) -> String {
             skip = true;
             continue;
         }
-        if line.starts_with("# person: ") || line.starts_with("# bootstrap: ") {
+        if line.starts_with("# person: ") || line.starts_with("# bootstrap: ") || line.starts_with("# peer: ") {
             skip = false;
             blank = true;
         }
@@ -153,5 +161,15 @@ mod tests {
         assert!(is_key("yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk="));
         assert!(!is_key("yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmZ="));
         assert!(!is_key("short="));
+    }
+
+    #[test]
+    fn drop_block_preserves_other_app_peers() {
+        let mixed = format!("{CONF}\n# peer: kitchen-tablet\n[Peer]\nPublicKey = KE\nPresharedKey = PE\nAllowedIPs = 10.8.1.2/32\n");
+        let after = drop_block(&mixed, "# person: c");
+        assert!(after.contains("# peer: kitchen-tablet"));
+        assert!(after.contains("AllowedIPs = 10.8.1.2/32"));
+        assert!(!after.contains("# person: c"));
+        assert_eq!(dropin_dir(Path::new("/etc/wireguard/wg0.conf")), Some(PathBuf::from("/etc/wireguard/wg0.d")));
     }
 }

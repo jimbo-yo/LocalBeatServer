@@ -188,6 +188,7 @@ fn the_server_agrees() {
         people: Some(s.d.paths.people_dir.clone()),
         users_file: Some(s.d.paths.users_file.clone()),
         playlists: None,
+        kept: None,
     };
     let logins = config.logins();
     let owners = config.users();
@@ -293,4 +294,51 @@ fn bootstrap_tunnels() {
     assert!(!conf(&s).contains("bootstrap"));
     s.d.bootstrap_remove("inv-abc123").unwrap();
     assert_eq!(s.d.list().unwrap().len(), 2, "devices untouched");
+}
+
+#[test]
+fn dropin_directory_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let dropin = p.join("wg0.d");
+    std::fs::create_dir_all(&dropin).unwrap();
+
+    let iface_orig = "[Interface]\nAddress = 10.8.0.1/16\nListenPort = 51820\nPrivateKey = SERVERPRIV\n";
+    let hc_key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+    let hc_orig = format!("# peer: kitchen\n# added 2026-12-12\n[Peer]\nPublicKey = {hc_key}\nPresharedKey = HCPSK\nAllowedIPs = 10.8.1.2/32\n");
+
+    std::fs::write(dropin.join("00-interface.conf"), iface_orig).unwrap();
+    std::fs::write(dropin.join("10-localbeat.conf"), "").unwrap();
+    std::fs::write(dropin.join("20-homecontrol.conf"), &hc_orig).unwrap();
+    std::fs::write(p.join("endpoint"), "vpn.example.com\n").unwrap();
+
+    let paths = Paths {
+        wg_conf: p.join("wg0.conf"),
+        endpoint_file: p.join("endpoint"),
+        people_dir: p.join("people"),
+        users_file: p.join("users"),
+    };
+    let d = Devices { paths, sys: Fake::default() };
+
+    let added = d.add(&named("sam-pixel")).unwrap();
+    assert_eq!(added.tunnel.server_key, "pub-SERVERPRIV");
+    assert_eq!(added.tunnel.address, "10.8.0.2/32");
+
+    // Public key collision across drop-ins must be rejected.
+    let dup = AddRequest { public_key: Some(hc_key.into()), ..named("other") };
+    assert!(d.add(&dup).unwrap_err().to_string().contains("already in use"));
+
+    // Bootstrap and removal touch only 10-localbeat.conf.
+    let b = d.bootstrap_add("inv-drop1", None).unwrap();
+    assert_eq!(b.address, "10.8.250.2/32");
+    assert_eq!(b.server_key, "pub-SERVERPRIV");
+    d.bootstrap_remove("inv-drop1").unwrap();
+    d.remove("sam-pixel").unwrap();
+
+    assert_eq!(std::fs::read_to_string(dropin.join("00-interface.conf")).unwrap(), iface_orig);
+    assert_eq!(std::fs::read_to_string(dropin.join("20-homecontrol.conf")).unwrap(), hc_orig);
+    let lb = std::fs::read_to_string(dropin.join("10-localbeat.conf")).unwrap();
+    assert!(!lb.contains("sam-pixel") && !lb.contains("inv-drop1"));
+    assert!(!p.join("wg0.conf").exists());
+    assert!(d.sys.syncs.get() >= 4);
 }
