@@ -23,6 +23,7 @@ fn config(people: Option<&Path>) -> Config {
         people: people.map(Path::to_path_buf),
         users_file: None,
         playlists: None,
+        kept: None,
     }
 }
 
