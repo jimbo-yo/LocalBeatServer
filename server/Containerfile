@@ -41,8 +41,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --user-group --no-create-home \
                --home-dir /nonexistent --shell /usr/sbin/nologin localbeat \
+    && install -d -m 755 /etc/localbeat \
     && install -d -m 750 -o localbeat -g localbeat \
-               /etc/localbeat \
                /var/cache/localbeat \
                /var/lib/localbeat \
                /var/lib/localbeat/playlists \
@@ -51,6 +51,9 @@ RUN apt-get update \
 
 COPY --from=builder /build/target/release/localbeat-server /usr/local/bin/localbeat-server
 
+# /etc/localbeat is root's and open to all (755): the settings, logins and
+# users files are mounted into it with their own permissions, and the Quadlets
+# run as the host's localbeat UID, which isn't this image's localbeat user.
 ENV RUST_LOG=info,lofty=error
 EXPOSE 4533
 
