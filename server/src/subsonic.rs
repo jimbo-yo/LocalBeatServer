@@ -184,6 +184,7 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
                 json!({ "name": crate::fmp4::EXTENSION, "versions": [1] }),
                 json!({ "name": crate::index::EXTENSION, "versions": [1] }),
                 json!({ "name": crate::wav::EXTENSION, "versions": [1] }),
+                json!({ "name": crate::lyrics::EXTENSION, "versions": [1] }),
             ];
             if state.kept.is_configured() {
                 exts.push(json!({ "name": KEPT_EXTENSION, "versions": [1] }));
@@ -252,6 +253,21 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
         },
         "getSong" => match p.get("id").and_then(|id| cat.songs.get(id)) {
             Some(s) => ok(json!({ "song": song_json(s, &cat.albums[&s.album_id]) })),
+            None => error(code::NOT_FOUND, "Song not found"),
+        },
+        // OpenSubsonic songLyrics: the FLAC's LYRICS tag (Studio ADR-0002).
+        "getLyricsBySongId" => match p.get("id").and_then(|id| cat.songs.get(id)).cloned() {
+            Some(song) => {
+                let text = tokio::task::spawn_blocking(move || crate::lyrics::read(&song.path).ok().flatten().map(|t| (t, song)))
+                    .await
+                    .ok()
+                    .flatten();
+                let list = match &text {
+                    Some((t, song)) => crate::lyrics::structured(Some(t), &song.artist, &song.title),
+                    None => crate::lyrics::structured(None, "", ""),
+                };
+                ok(json!({ "lyricsList": list }))
+            }
             None => error(code::NOT_FOUND, "Song not found"),
         },
         "search3" => {

@@ -103,7 +103,8 @@ Store presentation rules (in the doc).
 
 `<library>/Artist/Album/NN. Artist - Title.flac` (multi-CD sets in one folder:
 `2.07. Artist - Title.flac`), `cover.jpg`, embedded front cover, Vorbis
-comments with MusicBrainz IDs, GENRE, ORIGINALDATE (Picard-style names; older
+comments with MusicBrainz IDs, GENRE, ORIGINALDATE, LYRICS (LRC or plain,
+written by Studio; to serve via `getLyricsBySongId`, Studio ADR-0002) (Picard-style names; older
 whipper/cyanrip rips use lowercase keys: compare case-insensitively). Besides the FLAC library
 there's a **Miscellaneous** area (as is: AAC .m4a, MP3, some DRM .m4p that
 can't be played, PDFs): served too, converted to Opus on demand like FLAC

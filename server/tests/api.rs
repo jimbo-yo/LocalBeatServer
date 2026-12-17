@@ -257,6 +257,36 @@ async fn server_status() {
 /// FLAC/MP3/M4A while preserving `mtime`, detected by `startScan`, served as
 /// `genres`, `moods` and `aiEnriched` over OpenSubsonic.
 #[tokio::test]
+async fn lyrics_written_by_retag_are_served() {
+    let root = common::scratch("api-lyrics-root");
+    let copied = std::process::Command::new("cp").arg("-a").arg(common::fixtures().join("FLAC")).arg(&root).status().unwrap();
+    assert!(copied.success());
+    let s = common::server_over(&root, "api-lyrics");
+
+    let ext = s.call("getOpenSubsonicExtensions").await.json();
+    assert!(ext["openSubsonicExtensions"].as_array().unwrap().iter().any(|e| e["name"] == "songLyrics"));
+
+    let album = s.call(&format!("getAlbum?id={}", s.album_id("Born to Run"))).await.json()["album"].clone();
+    let song = &album["song"][0];
+    let (id, rel) = (song["id"].as_str().unwrap().to_string(), song["path"].as_str().unwrap().to_string());
+    let none = s.call(&format!("getLyricsBySongId?id={id}")).await.json();
+    assert_eq!(none["lyricsList"]["structuredLyrics"], serde_json::json!([]));
+
+    let line = serde_json::json!({"paths": [rel], "lyrics": "[00:01.00]In the day\n[00:03.50]we sweat it out", "lyrics_ours_md5": null});
+    let mut out = Vec::new();
+    localbeat_server::retag::process_stream(&localbeat_server::layout::Layout::new(&root), format!("{line}\n").as_bytes(), &mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().starts_with("updated FLAC/"));
+    localbeat_server::rescan_with(&s.state, false).await;
+
+    let got = s.call(&format!("getLyricsBySongId?id={id}")).await.json();
+    let set = &got["lyricsList"]["structuredLyrics"][0];
+    assert_eq!(set["synced"], true);
+    assert_eq!(set["line"][1], serde_json::json!({"start": 3500, "value": "we sweat it out"}));
+    let missing = s.call("getLyricsBySongId?id=nope").await.json();
+    assert_eq!(missing["status"], "failed");
+}
+
+#[tokio::test]
 async fn retag_preserves_mtime_and_serves_moods_and_ai_enriched() {
     let root = common::scratch("api-retag-root");
     for sub in ["FLAC", "Miscellaneous"] {

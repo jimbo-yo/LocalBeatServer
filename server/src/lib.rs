@@ -12,6 +12,7 @@ pub mod kept;
 pub mod layout;
 pub mod library;
 pub mod logins;
+pub mod lyrics;
 pub mod opus;
 pub mod people;
 pub mod playlists;
