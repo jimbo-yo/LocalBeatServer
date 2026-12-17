@@ -15,15 +15,11 @@ fn config(people: Option<&Path>) -> Config {
     Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         music: Some(common::fixtures().to_path_buf()),
-        libraries: vec![],
         cache: common::scratch("logins-cache"),
         workers: Some(1),
-        rescan_minutes: 10,
         users: vec![User { name: USER.into(), password: PASSWORD.into() }],
         people: people.map(Path::to_path_buf),
-        users_file: None,
-        playlists: None,
-        kept: None,
+        ..Config::default()
     }
 }
 

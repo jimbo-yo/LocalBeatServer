@@ -7,9 +7,12 @@ edition = "2024"
 anyhow = "1.0.104"
 axum = "0.8.9"
 bytes = "1.12.1"
+claxon = "0.4"
 hex = "0.4.3"
+libopusenc-static-sys = "1.0.3"
 lofty = "0.25.5"
 md-5 = "0.11.0"
+opus-static-sys = "1.5.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["full"] }
@@ -26,3 +29,14 @@ libc = "0.2.191"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# Build C / decoding dependencies optimized even in debug builds so MSVC links
+# against the release CRT (/MD, not /MDd) and FLAC->Opus tests run fast.
+[profile.dev.package.claxon]
+opt-level = 3
+
+[profile.dev.package.opus-static-sys]
+opt-level = 3
+
+[profile.dev.package.libopusenc-static-sys]
+opt-level = 3

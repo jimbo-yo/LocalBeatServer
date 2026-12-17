@@ -8,9 +8,9 @@
 //! only a device itself can report its own storage/download status.
 
 use crate::config::valid_name;
+use crate::fs_store::{self, DirLock, FileStamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -58,6 +58,7 @@ pub enum Op {
 #[derive(Debug)]
 pub enum Error {
     NotSetUp,
+    ReadOnly,
     NotFound,
     NotAuthorized,
     InvalidKey(String),
@@ -68,6 +69,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::NotSetUp => write!(f, "Kept storage is not configured on this server"),
+            Error::ReadOnly => write!(f, "This server instance has read-only state"),
             Error::NotFound => write!(f, "Device not found"),
             Error::NotAuthorized => write!(f, "That device belongs to another user"),
             Error::InvalidKey(k) => write!(f, "Invalid key: {k}"),
@@ -78,10 +80,41 @@ impl std::fmt::Display for Error {
 
 struct Files {
     dir: PathBuf,
+    read_only: bool,
     map: HashMap<String, DeviceKept>,
+    stamps: HashMap<String, FileStamp>,
 }
 
 impl Files {
+    fn sync_device(&mut self, device: &str) {
+        if !valid_name(device) {
+            return;
+        }
+        let file = self.dir.join(format!("{device}.json"));
+        let Ok(meta) = std::fs::metadata(&file) else {
+            self.map.remove(device);
+            self.stamps.remove(device);
+            return;
+        };
+        let stamp = fs_store::file_stamp(&meta);
+        if self.stamps.get(device) == Some(&stamp) && self.map.contains_key(device) {
+            return;
+        }
+        match std::fs::read(&file)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Ok(serde_json::from_slice::<DeviceKept>(&b)?))
+        {
+            Ok(mut r) if r.device == device => {
+                normalize(&mut r.albums);
+                normalize(&mut r.playlists);
+                self.map.insert(device.to_string(), r);
+                self.stamps.insert(device.to_string(), stamp);
+            }
+            Ok(_) => tracing::warn!("{}: its device name doesn't match the file name; skipped", file.display()),
+            Err(e) => tracing::warn!("{}: {e}; skipped", file.display()),
+        }
+    }
+
     fn get_or_empty(&self, device: &str) -> DeviceKept {
         self.map.get(device).cloned().unwrap_or_else(|| DeviceKept {
             device: device.to_string(),
@@ -91,13 +124,11 @@ impl Files {
 
     fn write(&mut self, record: DeviceKept) -> std::io::Result<()> {
         let file = self.dir.join(format!("{}.json", record.device));
-        let tmp = self.dir.join(format!("{}.json.tmp", record.device));
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?)?;
-            f.sync_all()?;
+        let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+        fs_store::atomic_write(&file, &bytes)?;
+        if let Ok(meta) = std::fs::metadata(&file) {
+            self.stamps.insert(record.device.clone(), fs_store::file_stamp(&meta));
         }
-        std::fs::rename(&tmp, &file)?;
         self.map.insert(record.device.clone(), record);
         Ok(())
     }
@@ -111,34 +142,46 @@ pub struct Store {
 impl Store {
     /// No folder: Kept storage isn't set up.
     pub fn open(dir: Option<&Path>) -> anyhow::Result<Store> {
+        Self::open_mode(dir, false)
+    }
+
+    pub fn open_mode(dir: Option<&Path>, read_only: bool) -> anyhow::Result<Store> {
         let Some(dir) = dir else { return Ok(Store { files: None }) };
-        std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("kept folder {}: {e}", dir.display()))?;
+        if !read_only {
+            std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("kept folder {}: {e}", dir.display()))?;
+        }
         let mut map = HashMap::new();
-        for entry in std::fs::read_dir(dir)?.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-            if !valid_name(stem) {
-                tracing::warn!("{}: not a device name; skipped", path.display());
-                continue;
-            }
-            let read = std::fs::read(&path)
-                .map_err(anyhow::Error::from)
-                .and_then(|b| Ok(serde_json::from_slice::<DeviceKept>(&b)?));
-            match read {
-                Ok(mut r) if r.device == stem => {
-                    normalize(&mut r.albums);
-                    normalize(&mut r.playlists);
-                    map.insert(r.device.clone(), r);
+        let mut stamps = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
                 }
-                Ok(_) => tracing::warn!("{}: its device name doesn't match the file name; skipped", path.display()),
-                Err(e) => tracing::warn!("{}: {e}; skipped", path.display()),
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+                if !valid_name(stem) {
+                    tracing::warn!("{}: not a device name; skipped", path.display());
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                let stamp = fs_store::file_stamp(&meta);
+                let read = std::fs::read(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|b| Ok(serde_json::from_slice::<DeviceKept>(&b)?));
+                match read {
+                    Ok(mut r) if r.device == stem => {
+                        normalize(&mut r.albums);
+                        normalize(&mut r.playlists);
+                        stamps.insert(r.device.clone(), stamp);
+                        map.insert(r.device.clone(), r);
+                    }
+                    Ok(_) => tracing::warn!("{}: its device name doesn't match the file name; skipped", path.display()),
+                    Err(e) => tracing::warn!("{}: {e}; skipped", path.display()),
+                }
             }
         }
-        tracing::info!("kept: {} device(s) in {}", map.len(), dir.display());
-        Ok(Store { files: Some(Mutex::new(Files { dir: dir.to_path_buf(), map })) })
+        tracing::info!("kept: {} device(s) in {}{}", map.len(), dir.display(), if read_only { " (read-only)" } else { "" });
+        Ok(Store { files: Some(Mutex::new(Files { dir: dir.to_path_buf(), read_only, map, stamps })) })
     }
 
     pub fn is_configured(&self) -> bool {
@@ -154,7 +197,9 @@ impl Store {
 
     /// Reads a device's Kept record (empty if the device hasn't kept anything yet).
     pub fn get(&self, device: &str) -> Result<DeviceKept, Error> {
-        let files = self.lock()?;
+        let mut files = self.lock()?;
+        let _dir_lock = DirLock::shared(&files.dir, "kept").map_err(Error::Save)?;
+        files.sync_device(device);
         Ok(files.get_or_empty(device))
     }
 
@@ -172,6 +217,11 @@ impl Store {
             }
         }
         let mut files = self.lock()?;
+        if files.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let _dir_lock = DirLock::exclusive(&files.dir, "kept").map_err(Error::Save)?;
+        files.sync_device(device);
         let mut record = files.get_or_empty(device);
         let mut albums: BTreeSet<String> = record.albums.iter().cloned().collect();
         let mut playlists: BTreeSet<String> = record.playlists.iter().cloned().collect();
@@ -200,6 +250,11 @@ impl Store {
         }
         status.reported = now_secs();
         let mut files = self.lock()?;
+        if files.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let _dir_lock = DirLock::exclusive(&files.dir, "kept").map_err(Error::Save)?;
+        files.sync_device(device);
         let mut record = files.get_or_empty(device);
         record.status = Some(status);
         files.write(record.clone()).map_err(Error::Save)?;

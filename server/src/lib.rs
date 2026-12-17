@@ -6,6 +6,7 @@
 pub mod clock;
 pub mod config;
 pub mod fmp4;
+pub mod fs_store;
 pub mod index;
 pub mod kept;
 pub mod layout;
@@ -16,6 +17,7 @@ pub mod people;
 pub mod playlists;
 pub mod remove;
 pub mod retag;
+pub mod soundfonts;
 pub mod stamp;
 pub mod status;
 pub mod subsonic;
@@ -24,10 +26,12 @@ pub mod wav;
 
 use anyhow::Result;
 use axum::Router;
+use axum::extract::State;
 use axum::routing::get;
 use library::Catalogue;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 pub struct AppState {
     pub config: config::Config,
@@ -38,6 +42,7 @@ pub struct AppState {
     logins: RwLock<Arc<logins::Logins>>,
     pub playlists: playlists::Store,
     pub kept: kept::Store,
+    pub soundfonts: soundfonts::Store,
     pub catalogue: RwLock<Arc<Catalogue>>,
     pub converter: Arc<opus::Converter>,
     converting: AtomicBool,
@@ -58,16 +63,24 @@ impl AppState {
     /// An empty catalogue until the first [rescan].
     pub fn new(config: config::Config) -> Result<Arc<AppState>> {
         let layout = config.layout()?;
-        let converter = Arc::new(opus::Converter::new(&config.cache, config.workers())?);
+        let converter = Arc::new(opus::Converter::with_options(
+            &config.cache,
+            config.workers(),
+            config.prune_cache,
+            Duration::from_secs(config.cache_prune_grace_secs),
+        )?);
         let logins = logins::Logins::new(config.logins(), config.users());
         tracing::info!("logins: {}", names(&logins));
-        let playlists = playlists::Store::open(config.playlists.as_deref())?;
-        let kept = kept::Store::open(config.kept_dir().as_deref())?;
+        let ro = config.read_only_state;
+        let playlists = playlists::Store::open_mode(config.playlists_dir().as_deref(), ro)?;
+        let kept = kept::Store::open_mode(config.kept_dir().as_deref(), ro)?;
+        let soundfonts = soundfonts::Store::open_mode(config.soundfonts_dir().as_deref(), ro)?;
         Ok(Arc::new(AppState {
             layout,
             logins: RwLock::new(Arc::new(logins)),
             playlists,
             kept,
+            soundfonts,
             catalogue: RwLock::new(Arc::new(Catalogue::default())),
             converter,
             converting: AtomicBool::new(false),
@@ -109,19 +122,36 @@ fn names(logins: &logins::Logins) -> String {
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/healthz", get(healthz))
         .route("/rest/{method}", get(subsonic::handle).post(subsonic::handle))
+        // Endpoints enforce their own body caps (read_params MAX_FORM, saveAmbientMix 128 KiB,
+        // and uploadSoundFont MAX_SF2_BYTES = 512 MiB), so disable Axum's 2 MiB default limit.
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(axum::middleware::from_fn(log_request))
         .with_state(state)
+}
+
+async fn healthz(State(state): State<Arc<AppState>>) -> axum::Json<serde_json::Value> {
+    let cat = state.catalogue.read().unwrap();
+    axum::Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "scanning": state.is_scanning(),
+        "songs": cat.songs.len(),
+        "albums": cat.albums.len(),
+        "readOnlyState": state.config.read_only_state,
+    }))
 }
 
 /// One log line per request: method, a few harmless parameters, status and
 /// time to the response headers (not the whole download). Never the whole
 /// query: Subsonic logins travel in it (`t`/`s`, or even `p`, the password).
-/// Covers at debug level: browsing asks for hundreds.
+/// Covers and healthz at debug level: browsing asks for hundreds.
 async fn log_request(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     const SHOWN: [&str; 6] = ["u", "id", "type", "format", "maxBitRate", "query"];
     let started = std::time::Instant::now();
-    let method = req.uri().path().trim_start_matches("/rest/").trim_end_matches(".view").to_string();
+    let path = req.uri().path().to_string();
+    let method = path.trim_start_matches("/rest/").trim_end_matches(".view").to_string();
     let query: Vec<&str> = req.uri().query().unwrap_or("").split('&').collect();
     let params: Vec<String> = SHOWN
         .iter()
@@ -137,7 +167,7 @@ async fn log_request(req: axum::extract::Request, next: axum::middleware::Next) 
         started.elapsed().as_millis(),
         range.unwrap_or_default()
     );
-    if method == "getCoverArt" {
+    if method == "getCoverArt" || path == "/healthz" {
         tracing::debug!(target: "localbeat_server::http", "{line}");
     } else {
         tracing::info!(target: "localbeat_server::http", "{line}");

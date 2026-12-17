@@ -2,8 +2,9 @@
 # Installed to /etc/containers/systemd/localbeat-server-dev.container by install.sh
 # (systemd generates localbeat-server-dev.service from this file).
 #
-# Shares the music library (/srv/music) read-only with prod, while keeping its
-# own config, port (4534), Opus cache, and playlists completely isolated.
+# Shares the music library (/srv/music) read-only with prod. By default keeps
+# its own isolated cache & playlists; see dev.example.toml to share prod's
+# state read-only (`read_only_state = true`, `prune_cache = false`).
 
 [Unit]
 Description=LocalBeat music server (dev container)
@@ -27,7 +28,13 @@ Environment=RUST_LOG=debug,lofty=error
 
 ReloadSignal=SIGHUP
 
-# Shared read-only music and logins; isolated writable cache & playlists.
+HealthCmd=/usr/local/bin/localbeat-server healthcheck
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=15s
+
+# Shared read-only music and logins; isolated writable cache & state by default.
 Volume=/srv/music:/srv/music:ro
 Volume=/etc/localbeat/dev.toml:/etc/localbeat/server.toml:ro
 Volume=/etc/localbeat/people:/etc/localbeat/people:ro

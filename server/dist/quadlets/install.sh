@@ -45,7 +45,12 @@ render_quadlet() {
 }
 
 if [[ $mode == dev || $mode == both ]]; then
-    install -d -m 750 -o localbeat -g localbeat /var/cache/localbeat-dev /var/lib/localbeat-dev /var/lib/localbeat-dev/playlists
+    install -d -m 750 -o localbeat -g localbeat \
+        /var/cache/localbeat-dev \
+        /var/lib/localbeat-dev \
+        /var/lib/localbeat-dev/playlists \
+        /var/lib/localbeat-dev/kept \
+        /var/lib/localbeat-dev/soundfonts
     install -d -m 750 -o root -g localbeat /etc/localbeat
     if [[ ! -e /etc/localbeat/dev.toml ]]; then
         install -m 640 -o root -g localbeat "$here/dev.example.toml" /etc/localbeat/dev.toml
@@ -66,7 +71,12 @@ shadow the Quadlet unit. When you are ready to cut prod over to the container:
   sudo systemctl start localbeat-server
 EOF
     fi
-    install -d -m 750 -o localbeat -g localbeat /var/cache/localbeat /var/lib/localbeat /var/lib/localbeat/playlists
+    install -d -m 750 -o localbeat -g localbeat \
+        /var/cache/localbeat \
+        /var/lib/localbeat \
+        /var/lib/localbeat/playlists \
+        /var/lib/localbeat/kept \
+        /var/lib/localbeat/soundfonts
     render_quadlet localbeat-server.container
     echo "Installed /etc/containers/systemd/localbeat-server.container"
 fi
