@@ -312,7 +312,8 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
   run as the music owner **without sudo** (installed to /usr/local/bin by
   setup.sh, which also installs `rsync-rrsync`): one line per computer in
   musicuser's authorized_keys, `restrict,from="192.168.1.0/24",command="/usr/bin/rrsync
-  -munge -no-del /srv/music" KEY localbeat-writer:NAME`. Test:
+  -munge -no-del /srv/music" KEY localbeat-writer:NAME` (the home network
+  is found on the Mac when it runs; 192.168.1.0/24 is an example). Test:
   `host/test-writers.sh` (anywhere, scratch file). For LocalBeat Studio:
   CDRipPipeline `docs/server-library.md`
 - Writers: `my-laptop` (Fedora laptop, key `~/.ssh/localbeat-studio`, no
@@ -339,7 +340,8 @@ cp localbeat-server.example.toml localbeat-server.toml   # holds passwords: not 
 ## Admin page (built 2026-11-13)
 
 - **`host/localbeat-admin`** (Python 3, standard library only): HTTPS on
-  the Mac's home address, **https://192.168.1.10:8443**, firewalled to
+  the Mac's home address, **https://<Mac's home address>:8443** (e.g.
+  `https://192.168.1.10:8443`; an example, not the real address), firewalled to
   the home network (not the tunnel: user's choice). Self-made certificate
   from setup.sh (10 years; the browser warns once; Let's Encrypt can't
   issue for a home-only page without opening port 80 or owning a DNS zone).
