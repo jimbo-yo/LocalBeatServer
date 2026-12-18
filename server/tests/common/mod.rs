@@ -61,15 +61,11 @@ pub fn server_with(root: &Path, name: &str, change: impl FnOnce(&mut Config)) ->
     let mut config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         music: Some(root.to_path_buf()),
-        libraries: vec![],
         cache: scratch(&format!("{name}-cache")),
         workers: Some(2),
-        rescan_minutes: 10,
         users: vec![User { name: USER.into(), password: PASSWORD.into() }],
-        people: None,
-        users_file: None,
-        playlists: None,
-        kept: None,
+        cache_prune_grace_secs: 0,
+        ..Config::default()
     };
     change(&mut config);
     if config.playlists.is_none() {
@@ -77,6 +73,9 @@ pub fn server_with(root: &Path, name: &str, change: impl FnOnce(&mut Config)) ->
     }
     if config.kept.is_none() {
         config.kept = Some(scratch(&format!("{name}-kept")));
+    }
+    if config.soundfonts.is_none() {
+        config.soundfonts = Some(scratch(&format!("{name}-soundfonts")));
     }
     let state = AppState::new(config).unwrap();
     let cat = library::scan(&state.layout, None);

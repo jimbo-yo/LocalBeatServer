@@ -180,15 +180,10 @@ fn the_server_agrees() {
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         music: Some("/srv/music".into()),
-        libraries: vec![],
         cache: "/tmp/c".into(),
-        workers: None,
-        rescan_minutes: 10,
-        users: vec![],
         people: Some(s.d.paths.people_dir.clone()),
         users_file: Some(s.d.paths.users_file.clone()),
-        playlists: None,
-        kept: None,
+        ..Config::default()
     };
     let logins = config.logins();
     let owners = config.users();

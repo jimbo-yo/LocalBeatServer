@@ -173,7 +173,7 @@ async fn form_post_and_extensions() {
     let s = common::server("pl-form");
     let ext = s.call("getOpenSubsonicExtensions").await.json();
     let names: Vec<&str> = ext["openSubsonicExtensions"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["formPost", "localbeatPlaylistSharing", "localbeatAiTags", "localbeatServerStatus", "localbeatFmp4", "localbeatIndex", "localbeatWav", "localbeatKept"]);
+    assert_eq!(names, ["formPost", "localbeatPlaylistSharing", "localbeatAiTags", "localbeatServerStatus", "localbeatFmp4", "localbeatIndex", "localbeatWav", "songLyrics", "localbeatKept", "localbeatSoundFonts"]);
 
     let all: Vec<String> = s.state.catalogue.read().unwrap().songs_by_title.clone();
     let body = format!("name={}&{}", encode("Everything & more"), all.iter().map(|id| format!("songId={id}")).collect::<Vec<_>>().join("&"));
@@ -197,8 +197,12 @@ async fn kept_across_restarts() {
     let pl = second.call(&format!("getPlaylist?id={id}")).await.json();
     assert_eq!(pl["playlist"]["name"], "Keep");
     assert_eq!(titles(&pl["playlist"]), ["Hunter"]);
-    // Nothing half-written left behind.
-    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    // Nothing half-written left behind (the store's lock file aside).
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != ".playlists.lock")
+        .collect();
     assert_eq!(names, [format!("{id}.json")]);
     // A damaged file is skipped, not fatal.
     std::fs::write(dir.join("pbroken000000.json"), "{ not json").unwrap();

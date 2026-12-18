@@ -38,6 +38,10 @@ users = "/etc/localbeat/users"
 # systemd; not the cache, which is disposable). Back it up with the music.
 playlists = "/var/lib/localbeat/playlists"
 
+# Shared SoundFont packs (.sf2) and per-user ambient mixes. Defaults to a
+# sibling `soundfonts` folder next to `playlists` (here `/var/lib/localbeat/soundfonts`).
+# soundfonts = "/var/lib/localbeat/soundfonts"
+
 # Logins written here instead, e.g. a shared one for testing:
 # [[user]]
 # name = "dev"

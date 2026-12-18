@@ -28,7 +28,13 @@ Environment=RUST_LOG=info,lofty=error
 # Reload logins & users file on `systemctl reload localbeat-server` (used by localbeat-people).
 ReloadSignal=SIGHUP
 
-# Music & config are read-only; only cache and playlists/state are writable.
+HealthCmd=/usr/local/bin/localbeat-server healthcheck
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=15s
+
+# Music & config are read-only; only cache and playlists/kept/soundfonts state are writable.
 Volume=/srv/music:/srv/music:ro
 Volume=/etc/localbeat/server.toml:/etc/localbeat/server.toml:ro
 Volume=/etc/localbeat/people:/etc/localbeat/people:ro

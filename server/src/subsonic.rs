@@ -9,8 +9,9 @@
 use crate::AppState;
 use crate::kept;
 use crate::library::{Album, Catalogue, Song, cover_bytes, fold, iso8601};
-use crate::playlists;
 use crate::opus::{self, Opus};
+use crate::playlists;
+use crate::soundfonts;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -183,9 +184,13 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
                 json!({ "name": crate::fmp4::EXTENSION, "versions": [1] }),
                 json!({ "name": crate::index::EXTENSION, "versions": [1] }),
                 json!({ "name": crate::wav::EXTENSION, "versions": [1] }),
+                json!({ "name": crate::lyrics::EXTENSION, "versions": [1] }),
             ];
             if state.kept.is_configured() {
                 exts.push(json!({ "name": KEPT_EXTENSION, "versions": [1] }));
+            }
+            if state.soundfonts.is_configured() {
+                exts.push(json!({ "name": soundfonts::EXTENSION, "versions": [1] }));
             }
             ok(json!({ "openSubsonicExtensions": exts }))
         }
@@ -217,6 +222,9 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
         "getDevices" | "getKept" | "updateKept" | "reportDeviceStatus" => {
             kept_call(&state, &logins, &caller, &method, &p)
         }
+        "getSoundFonts" | "downloadSoundFont" | "uploadSoundFont" | "deleteSoundFont" | "saveAmbientMix" => {
+            soundfont_call(&state, &caller, &method, &p, req).await
+        }
         // The users, for sharing a playlist (any login; names only).
         "getUsers" => {
             let users: Vec<Value> = logins.user_names().into_iter().map(|u| json!({ "username": u })).collect();
@@ -245,6 +253,21 @@ pub async fn handle(State(state): State<Arc<AppState>>, Path(method): Path<Strin
         },
         "getSong" => match p.get("id").and_then(|id| cat.songs.get(id)) {
             Some(s) => ok(json!({ "song": song_json(s, &cat.albums[&s.album_id]) })),
+            None => error(code::NOT_FOUND, "Song not found"),
+        },
+        // OpenSubsonic songLyrics: the FLAC's LYRICS tag (Studio ADR-0002).
+        "getLyricsBySongId" => match p.get("id").and_then(|id| cat.songs.get(id)).cloned() {
+            Some(song) => {
+                let text = tokio::task::spawn_blocking(move || crate::lyrics::read(&song.path).ok().flatten().map(|t| (t, song)))
+                    .await
+                    .ok()
+                    .flatten();
+                let list = match &text {
+                    Some((t, song)) => crate::lyrics::structured(Some(t), &song.artist, &song.title),
+                    None => crate::lyrics::structured(None, "", ""),
+                };
+                ok(json!({ "lyricsList": list }))
+            }
             None => error(code::NOT_FOUND, "Song not found"),
         },
         "search3" => {
@@ -504,7 +527,7 @@ fn playlist_call(state: &AppState, logins: &crate::logins::Logins, caller: &crat
         Err(e) => {
             let c = match e {
                 playlists::Error::NotFound | playlists::Error::UnknownSong(_) | playlists::Error::UnknownUser(_) => code::NOT_FOUND,
-                playlists::Error::NotOwner => code::NOT_AUTHORIZED,
+                playlists::Error::NotOwner | playlists::Error::ReadOnly => code::NOT_AUTHORIZED,
                 playlists::Error::NoName => code::MISSING_PARAM,
                 playlists::Error::NotSetUp | playlists::Error::BadIndex(_) | playlists::Error::Save(_) => code::GENERIC,
             };
@@ -614,7 +637,7 @@ fn kept_call(
         Err(e) => {
             let c = match e {
                 kept::Error::NotFound => code::NOT_FOUND,
-                kept::Error::NotAuthorized => code::NOT_AUTHORIZED,
+                kept::Error::NotAuthorized | kept::Error::ReadOnly => code::NOT_AUTHORIZED,
                 kept::Error::NotSetUp | kept::Error::InvalidKey(_) | kept::Error::Save(_) => code::GENERIC,
             };
             error(c, &e.to_string())
@@ -739,4 +762,159 @@ fn device_status_json(st: &kept::DeviceStatus) -> Value {
         "totalSongs": st.total_songs,
         "reported": iso8601(st.reported),
     })
+}
+
+// ---- Shared SoundFonts & per-user ambient mix (localbeatSoundFonts) ----
+
+fn sf_error(e: soundfonts::Error) -> Response {
+    let c = match e {
+        soundfonts::Error::NotFound => code::NOT_FOUND,
+        soundfonts::Error::ReadOnly => code::NOT_AUTHORIZED,
+        soundfonts::Error::NotSetUp
+        | soundfonts::Error::InvalidPack(_)
+        | soundfonts::Error::InvalidMix(_)
+        | soundfonts::Error::TooLarge
+        | soundfonts::Error::Io(_) => code::GENERIC,
+    };
+    error(c, &e.to_string())
+}
+
+async fn soundfont_call(
+    state: &AppState,
+    caller: &crate::logins::Caller,
+    method: &str,
+    p: &Params,
+    req: Request,
+) -> Response {
+    use md5::{Digest, Md5};
+    use tokio::io::AsyncWriteExt;
+    use tokio_stream::StreamExt;
+
+    match method {
+        "getSoundFonts" => {
+            let packs = match state.soundfonts.list_packs() {
+                Ok(list) => list,
+                Err(e) => return sf_error(e),
+            };
+            let mix = match state.soundfonts.get_mix(&caller.user) {
+                Ok(m) => m,
+                Err(e) => return sf_error(e),
+            };
+            ok(json!({ "soundFonts": { "pack": packs, "mix": mix } }))
+        }
+        "downloadSoundFont" => {
+            let Some(name) = p.get("name").filter(|s| !s.is_empty()) else {
+                return error(code::MISSING_PARAM, "Missing parameter: name");
+            };
+            let path = match state.soundfonts.pack_path(name) {
+                Ok(p) => p,
+                Err(e) => return sf_error(e),
+            };
+            serve_file(&path, "application/octet-stream", req).await
+        }
+        "uploadSoundFont" => {
+            let Some(name) = p.get("name").filter(|s| !s.is_empty()).cloned() else {
+                return error(code::MISSING_PARAM, "Missing parameter: name");
+            };
+            let (tmp, final_path) = match state.soundfonts.prepare_upload(&name) {
+                Ok(paths) => paths,
+                Err(e) => return sf_error(e),
+            };
+            let mut file = match tokio::fs::File::create(&tmp).await {
+                Ok(f) => f,
+                Err(e) => return sf_error(soundfonts::Error::Io(e)),
+            };
+            let mut stream = req.into_body().into_data_stream();
+            let mut hasher = Md5::new();
+            let mut total: u64 = 0;
+            let mut header = [0u8; 12];
+            let mut header_len: usize = 0;
+            let mut checked_header = false;
+
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = match chunk_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return error(code::GENERIC, &format!("Upload read failed: {e}"));
+                    }
+                };
+                if total + chunk.len() as u64 > soundfonts::MAX_SF2_BYTES {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return sf_error(soundfonts::Error::TooLarge);
+                }
+                if !checked_header {
+                    let take = (12 - header_len).min(chunk.len());
+                    header[header_len..header_len + take].copy_from_slice(&chunk[..take]);
+                    header_len += take;
+                    if header_len == 12 {
+                        checked_header = true;
+                        if &header[0..4] != b"RIFF" || &header[8..12] != b"sfbk" {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            return sf_error(soundfonts::Error::InvalidPack(
+                                "Not a valid SoundFont (.sf2) file".into(),
+                            ));
+                        }
+                    }
+                }
+                if let Err(e) = file.write_all(&chunk).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return sf_error(soundfonts::Error::Io(e));
+                }
+                hasher.update(&chunk);
+                total += chunk.len() as u64;
+            }
+            if !checked_header {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return sf_error(soundfonts::Error::InvalidPack(
+                    "SoundFont file is too short".into(),
+                ));
+            }
+            if let Err(e) = file.sync_all().await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return sf_error(soundfonts::Error::Io(e));
+            }
+            drop(file);
+
+            let md5 = hex::encode(hasher.finalize());
+            match state.soundfonts.finalize_upload(&name, &tmp, &final_path, total, md5) {
+                Ok(info) => ok(json!({ "pack": info })),
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    sf_error(e)
+                }
+            }
+        }
+        "deleteSoundFont" => {
+            let Some(name) = p.get("name").filter(|s| !s.is_empty()) else {
+                return error(code::MISSING_PARAM, "Missing parameter: name");
+            };
+            match state.soundfonts.delete_pack(name) {
+                Ok(()) => ok(json!({})),
+                Err(e) => sf_error(e),
+            }
+        }
+        "saveAmbientMix" => {
+            let raw_json = if let Some(m) = p.get("mix") {
+                m.clone()
+            } else {
+                let Ok(bytes) = axum::body::to_bytes(req.into_body(), 128 * 1024).await else {
+                    return error(code::GENERIC, "Mix payload too large");
+                };
+                if bytes.is_empty() {
+                    return error(code::MISSING_PARAM, "Missing parameter: mix");
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            let mix: soundfonts::AmbientMix = match serde_json::from_str(&raw_json) {
+                Ok(m) => m,
+                Err(e) => return error(code::GENERIC, &format!("Invalid mix JSON: {e}")),
+            };
+            match state.soundfonts.save_mix(&caller.user, mix) {
+                Ok(saved) => ok(json!({ "mix": saved })),
+                Err(e) => sf_error(e),
+            }
+        }
+        _ => error(code::GENERIC, &format!("Not implemented: {method}")),
+    }
 }

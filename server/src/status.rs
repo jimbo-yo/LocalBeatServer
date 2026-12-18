@@ -45,10 +45,18 @@ pub async fn status(state: &Arc<AppState>) -> Value {
         Ok(text) => v["fastfetch"] = json!(text),
         Err(e) => v["fastfetchError"] = json!(e),
     }
-    if let Some(backup) = read_backup_status(Path::new(
-        &std::env::var("LOCALBEAT_BACKUP_STATUS")
-            .unwrap_or_else(|_| "/var/lib/localbeat/backup-status.json".to_string()),
-    )) {
+    let default_backup = state
+        .config
+        .state
+        .as_ref()
+        .map(|s| s.join("backup-status.json"))
+        .unwrap_or_else(|| PathBuf::from("/var/lib/localbeat/backup-status.json"));
+    let backup_path = std::env::var("LOCALBEAT_BACKUP_STATUS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(default_backup);
+    if let Some(backup) = read_backup_status(&backup_path) {
         v["backup"] = backup;
     }
     v
@@ -203,7 +211,12 @@ fn space(_: &Path) -> Option<Space> {
 /// in the cache folder (the one place the service may write).
 async fn fastfetch(cache: &Path) -> Result<String, String> {
     let config = cache.join("fastfetch.jsonc");
-    let with_config = std::fs::write(&config, FASTFETCH_CONFIG).is_ok();
+    let up_to_date = std::fs::read_to_string(&config).is_ok_and(|s| s == FASTFETCH_CONFIG);
+    let with_config = if up_to_date {
+        true
+    } else {
+        crate::fs_store::atomic_write(&config, FASTFETCH_CONFIG.as_bytes()).is_ok()
+    };
     let run = |args: Vec<std::ffi::OsString>| async move {
         let mut cmd = tokio::process::Command::new("fastfetch");
         cmd.args(args).kill_on_drop(true).stdin(std::process::Stdio::null());

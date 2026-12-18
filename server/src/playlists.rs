@@ -12,11 +12,11 @@
 //! all-or-nothing on unknown songs and users, indexes that count the songs
 //! shown. The Subsonic handler only reads parameters and writes JSON.
 
+use crate::fs_store::{self, DirLock, FileStamp};
 use crate::layout::{LibraryFolder, song_id};
 use crate::library::{Catalogue, Song, fold};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -128,20 +128,68 @@ impl<'a> Lookup<'a> {
 /// The playlists folder and what's in it.
 struct Lists {
     dir: PathBuf,
+    read_only: bool,
     map: HashMap<String, Playlist>,
+    stamps: HashMap<String, FileStamp>,
 }
 
 impl Lists {
+    fn sync_from_disk(&mut self) {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) if self.read_only && e.kind() == std::io::ErrorKind::NotFound => {
+                self.map.clear();
+                self.stamps.clear();
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("reading playlists folder {}: {e}", self.dir.display());
+                return;
+            }
+        };
+        let mut seen = HashSet::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let stamp = fs_store::file_stamp(&meta);
+            if self.stamps.get(&stem) == Some(&stamp) && self.map.contains_key(&stem) {
+                seen.insert(stem);
+                continue;
+            }
+            let read = std::fs::read(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| Ok(serde_json::from_slice::<Playlist>(&b)?));
+            match read {
+                Ok(p) if p.id == stem => {
+                    self.map.insert(p.id.clone(), p);
+                    self.stamps.insert(stem.clone(), stamp);
+                    seen.insert(stem);
+                }
+                Ok(_) => tracing::warn!("{}: its id doesn't match the file name; skipped", path.display()),
+                Err(e) => tracing::warn!("{}: {e}; skipped", path.display()),
+            }
+        }
+        self.map.retain(|k, _| seen.contains(k));
+        self.stamps.retain(|k, _| seen.contains(k));
+    }
+
     /// Writes the playlist's file (whole or not at all), then keeps it.
     fn put(&mut self, p: Playlist) -> std::io::Result<()> {
         let file = self.dir.join(format!("{}.json", p.id));
-        let tmp = self.dir.join(format!("{}.json.tmp", p.id));
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(&p).map_err(std::io::Error::other)?)?;
-            f.sync_all()?;
+        let bytes = serde_json::to_vec_pretty(&p).map_err(std::io::Error::other)?;
+        fs_store::atomic_write(&file, &bytes)?;
+        if let Ok(meta) = std::fs::metadata(&file) {
+            self.stamps.insert(p.id.clone(), fs_store::file_stamp(&meta));
         }
-        std::fs::rename(&tmp, &file)?;
         self.map.insert(p.id.clone(), p);
         Ok(())
     }
@@ -153,6 +201,7 @@ impl Lists {
             Err(e) => return Err(e),
         }
         self.map.remove(id);
+        self.stamps.remove(id);
         Ok(())
     }
 
@@ -178,25 +227,23 @@ pub struct Store {
 impl Store {
     /// No folder: playlists aren't set up (the calls say so).
     pub fn open(dir: Option<&Path>) -> anyhow::Result<Store> {
+        Self::open_mode(dir, false)
+    }
+
+    pub fn open_mode(dir: Option<&Path>, read_only: bool) -> anyhow::Result<Store> {
         let Some(dir) = dir else { return Ok(Store { lists: None }) };
-        std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("playlists folder {}: {e}", dir.display()))?;
-        let mut map = HashMap::new();
-        for entry in std::fs::read_dir(dir)?.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let read = std::fs::read(&path).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Playlist>(&b)?));
-            match read {
-                Ok(p) if path.file_stem().and_then(|s| s.to_str()) == Some(p.id.as_str()) => {
-                    map.insert(p.id.clone(), p);
-                }
-                Ok(_) => tracing::warn!("{}: its id doesn't match the file name; skipped", path.display()),
-                Err(e) => tracing::warn!("{}: {e}; skipped", path.display()),
-            }
+        if !read_only {
+            std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("playlists folder {}: {e}", dir.display()))?;
         }
-        tracing::info!("playlists: {} in {}", map.len(), dir.display());
-        Ok(Store { lists: Some(Mutex::new(Lists { dir: dir.to_path_buf(), map })) })
+        let mut lists = Lists {
+            dir: dir.to_path_buf(),
+            read_only,
+            map: HashMap::new(),
+            stamps: HashMap::new(),
+        };
+        lists.sync_from_disk();
+        tracing::info!("playlists: {} in {}{}", lists.map.len(), dir.display(), if read_only { " (read-only)" } else { "" });
+        Ok(Store { lists: Some(Mutex::new(lists)) })
     }
 
     fn lock(&self) -> Option<MutexGuard<'_, Lists>> {
@@ -207,14 +254,26 @@ impl Store {
     /// sharing with [`users`] (the server's user names). Holds the lock
     /// until dropped: one session at a time (a second one waits for it).
     pub fn session<'s, 'c>(&'s self, me: &str, cat: &'c Catalogue, users: Vec<String>) -> Result<Session<'s, 'c>, Error> {
-        let lists = self.lock().ok_or(Error::NotSetUp)?;
-        Ok(Session { lists, me: me.to_string(), cat, lookup: Lookup::new(cat), users })
+        let mut lists = self.lock().ok_or(Error::NotSetUp)?;
+        let dir_lock = if lists.read_only {
+            DirLock::shared(&lists.dir, "playlists")
+        } else {
+            DirLock::exclusive(&lists.dir, "playlists")
+        }
+        .map_err(Error::Save)?;
+        lists.sync_from_disk();
+        Ok(Session { lists, _dir_lock: dir_lock, me: me.to_string(), cat, lookup: Lookup::new(cat), users })
     }
 
     /// After a scan: entries found again under another path (by recording or
     /// name) get that path, so they're exact again.
     pub fn refresh(&self, cat: &Catalogue) {
         let Some(mut lists) = self.lock() else { return };
+        if lists.read_only {
+            return;
+        }
+        let Ok(_dir_lock) = DirLock::exclusive(&lists.dir, "playlists") else { return };
+        lists.sync_from_disk();
         let lookup = Lookup::new(cat);
         let mut changed = Vec::new();
         for p in lists.map.values() {
@@ -244,6 +303,8 @@ impl Store {
 pub enum Error {
     /// No playlists folder in the settings.
     NotSetUp,
+    /// Server is configured with read-only state.
+    ReadOnly,
     /// No such playlist, or not one this user may see.
     NotFound,
     /// Someone else's: only its owner changes it.
@@ -261,6 +322,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::NotSetUp => write!(f, "Playlists are not set up on this server"),
+            Error::ReadOnly => write!(f, "This server instance has read-only state"),
             Error::NotFound => write!(f, "Playlist not found"),
             Error::NotOwner => write!(f, "Only its owner can change this playlist"),
             Error::UnknownSong(id) => write!(f, "Song not found: {id}"),
@@ -300,6 +362,7 @@ pub struct Edit {
 /// One call's view of the playlists: see [`Store::session`].
 pub struct Session<'s, 'c> {
     lists: MutexGuard<'s, Lists>,
+    _dir_lock: DirLock,
     me: String,
     cat: &'c Catalogue,
     lookup: Lookup<'c>,
@@ -329,6 +392,9 @@ impl<'c> Session<'_, 'c> {
 
     /// A new playlist of this user's.
     pub fn create(&mut self, name: Option<&str>, songs: &[&str], shared_with: Option<Vec<String>>) -> Result<View<'c>, Error> {
+        if self.lists.read_only {
+            return Err(Error::ReadOnly);
+        }
         let entries = self.entries(songs)?;
         let shared = self.sharing(shared_with)?;
         let name = name_of(name).ok_or(Error::NoName)?;
@@ -349,6 +415,9 @@ impl<'c> Session<'_, 'c> {
 
     /// Its songs replaced (how clients reorder); name and sharing too when given.
     pub fn replace(&mut self, id: &str, name: Option<&str>, songs: &[&str], shared_with: Option<Vec<String>>) -> Result<View<'c>, Error> {
+        if self.lists.read_only {
+            return Err(Error::ReadOnly);
+        }
         let mut pl = self.editable(id)?.clone();
         pl.entries = self.entries(songs)?;
         if let Some(s) = self.sharing(shared_with)? {
@@ -362,6 +431,9 @@ impl<'c> Session<'_, 'c> {
     }
 
     pub fn edit(&mut self, id: &str, edit: Edit) -> Result<View<'c>, Error> {
+        if self.lists.read_only {
+            return Err(Error::ReadOnly);
+        }
         let mut pl = self.editable(id)?.clone();
         let adds = self.entries(&edit.add.iter().map(String::as_str).collect::<Vec<_>>())?;
         let shared = self.sharing(edit.shared_with)?;
@@ -391,6 +463,9 @@ impl<'c> Session<'_, 'c> {
     }
 
     pub fn delete(&mut self, id: &str) -> Result<(), Error> {
+        if self.lists.read_only {
+            return Err(Error::ReadOnly);
+        }
         self.editable(id)?;
         self.lists.remove(id).map_err(Error::Save)
     }

@@ -35,8 +35,9 @@ async fn opus_copy_is_clean() {
 
     // The master FLAC is never touched.
     let master = common::fixtures().join("FLAC/Bruce Springsteen/Born to Run/01. Bruce Springsteen - Thunder Road.flac");
-    let out = std::process::Command::new("metaflac").arg("--show-tag=REPLAYGAIN_TRACK_GAIN").arg(&master).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "REPLAYGAIN_TRACK_GAIN=-8.20 dB");
+    let reader = claxon::FlacReader::open(&master).unwrap();
+    let rg: Vec<&str> = reader.get_tag("REPLAYGAIN_TRACK_GAIN").collect();
+    assert_eq!(rg, ["-8.20 dB"]);
 }
 
 #[tokio::test]

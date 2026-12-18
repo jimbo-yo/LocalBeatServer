@@ -88,11 +88,29 @@ pub fn join(base: &Path, song_path: &str) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     music: PathBuf,
+    flac_dir: Option<PathBuf>,
+    misc_dir: Option<PathBuf>,
 }
 
 impl Layout {
     pub fn new(music: impl Into<PathBuf>) -> Layout {
-        Layout { music: music.into() }
+        Layout {
+            music: music.into(),
+            flac_dir: None,
+            misc_dir: None,
+        }
+    }
+
+    pub fn with_overrides(
+        music: impl Into<PathBuf>,
+        flac_dir: Option<PathBuf>,
+        misc_dir: Option<PathBuf>,
+    ) -> Layout {
+        Layout {
+            music: music.into(),
+            flac_dir,
+            misc_dir,
+        }
     }
 
     /// From the old `libraries = [...]` setting: each must be `<music>/FLAC`
@@ -123,7 +141,16 @@ impl Layout {
     }
 
     pub fn folder(&self, folder: LibraryFolder) -> PathBuf {
-        self.music.join(folder.name())
+        match folder {
+            LibraryFolder::Flac => self
+                .flac_dir
+                .clone()
+                .unwrap_or_else(|| self.music.join(folder.name())),
+            LibraryFolder::Miscellaneous => self
+                .misc_dir
+                .clone()
+                .unwrap_or_else(|| self.music.join(folder.name())),
+        }
     }
 
     /// Where songs taken out of the library go (never scanned).

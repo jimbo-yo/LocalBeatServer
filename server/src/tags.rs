@@ -86,7 +86,7 @@ pub struct Change<'a> {
 }
 
 impl Change<'_> {
-    fn has_tag_edits(&self) -> bool {
+    pub fn has_tag_edits(&self) -> bool {
         self.genres.is_some()
             || self.moods.is_some()
             || self.energy.is_some()

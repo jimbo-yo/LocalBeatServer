@@ -5,6 +5,9 @@
 //!   {"path":"Artist/Album/01. Song.flac","genres":["Rock","Hard Rock"],"moods":["Energetic"],"ai_enriched":"v1"}
 //! or a batch of paths with the same tags and/or cover image:
 //!   {"paths":["Artist/Album/01. Song.flac",...],"genres":[...],"moods":[...],"ai_enriched":"v1","cover_b64":"...","cover_mime":"image/jpeg"}
+//! or lyrics (FLAC only; Studio ADR-0002), written only over no lyrics or
+//! over the ones Studio wrote (MD5 `lyrics_ours_md5`), else answered `kept`:
+//!   {"paths":["Artist/Album/01. Song.flac"],"lyrics":"[00:12.00]...","lyrics_ours_md5":null}
 //!
 //! The tags are written by [`crate::tags::write`] (each format's own tag, the
 //! modified second kept); this module reads the requests, checks the paths and
@@ -53,6 +56,12 @@ pub struct RetagRequest {
     /// Optional MIME type hint for `cover_b64` (sniffed from magic bytes if omitted).
     #[serde(default)]
     pub cover_mime: Option<String>,
+    /// Lyrics to write (LRC or plain), see [`crate::lyrics::write`].
+    #[serde(default)]
+    pub lyrics: Option<String>,
+    /// MD5 of the lyrics Studio wrote before, which may be replaced.
+    #[serde(default)]
+    pub lyrics_ours_md5: Option<String>,
 }
 
 fn deserialize_double_option<'de, D>(d: D) -> std::result::Result<Option<Option<String>>, D::Error>
@@ -224,8 +233,18 @@ pub fn process_stream(layout: &Layout, reader: impl BufRead, mut writer: impl Wr
                     ai_enriched: marker,
                     cover: cover_ref,
                 };
-                match tags::write(&full, &change) {
-                    Ok(()) => {
+                let tagged = if change.has_tag_edits() || cover_ref.is_some() {
+                    tags::write(&full, &change)
+                } else {
+                    Ok(())
+                };
+                let tagged = tagged.and_then(|()| match &req.lyrics {
+                    Some(text) => crate::lyrics::write(&full, Some(text), req.lyrics_ours_md5.as_deref()),
+                    None => Ok(true),
+                });
+                match tagged {
+                    Ok(false) => writeln!(writer, "kept {folder}/{rel}")?,
+                    Ok(true) => {
                         if let Some((bytes, mime)) = cover_ref {
                             if let Some(dir) = full.parent() {
                                 if cover_dirs_done.insert(dir.to_path_buf()) {
@@ -292,6 +311,48 @@ mod tests {
                 "missing Artist/Album/01. Missing.flac",
             ]
         );
+    }
+
+    /// A FLAC with only a STREAMINFO block (44.1 kHz, 16-bit stereo, no audio).
+    fn empty_flac(path: &Path) {
+        let mut b = b"fLaC".to_vec();
+        b.extend([0x80, 0, 0, 34]); // last block, STREAMINFO, 34 bytes
+        b.extend([0x10, 0x00, 0x10, 0x00, 0, 0, 0, 0, 0, 0]);
+        b.extend([0x0A, 0xC4, 0x42, 0xF0, 0, 0, 0, 0]);
+        b.extend([0u8; 16]);
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn lyrics_go_only_over_nothing_or_studios_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir.path().join("FLAC/Artist/Album");
+        std::fs::create_dir_all(&album).unwrap();
+        let file = album.join("01. Artist - Song.flac");
+        empty_flac(&file);
+        let layout = Layout::new(dir.path());
+        let run = |line: serde_json::Value| {
+            let mut out = Vec::new();
+            process_stream(&layout, format!("{line}\n").as_bytes(), &mut out).unwrap();
+            String::from_utf8(out).unwrap().trim().to_string()
+        };
+        let rel = "Artist/Album/01. Artist - Song.flac";
+        let md5 = crate::lyrics::md5_hex;
+        assert_eq!(run(serde_json::json!({"paths": [rel], "lyrics": "plain"})), format!("updated FLAC/{rel}"));
+        assert_eq!(crate::lyrics::read(&file).unwrap().as_deref(), Some("plain"));
+        // Not Studio's (no fingerprint / another one): kept.
+        assert_eq!(run(serde_json::json!({"paths": [rel], "lyrics": "[00:01.00]x"})), format!("kept FLAC/{rel}"));
+        assert_eq!(
+            run(serde_json::json!({"paths": [rel], "lyrics": "[00:01.00]x", "lyrics_ours_md5": md5("other")})),
+            format!("kept FLAC/{rel}")
+        );
+        // Studio's own: upgraded.
+        assert_eq!(
+            run(serde_json::json!({"paths": [rel], "lyrics": "[00:01.00]x", "lyrics_ours_md5": md5("plain")})),
+            format!("updated FLAC/{rel}")
+        );
+        assert_eq!(crate::lyrics::read(&file).unwrap().as_deref(), Some("[00:01.00]x"));
+        assert!(run(serde_json::json!({"paths": ["Artist/Album/02. Missing.flac"], "lyrics": "x"})).starts_with("missing"));
     }
 
     #[test]

@@ -7,16 +7,21 @@ listen = "0.0.0.0:4533"
 # Same music folders as prod, mounted read-only.
 music = "/srv/music"
 
-# Isolated cache & playlists (mapped to /var/cache/localbeat-dev and /var/lib/localbeat-dev on host).
+# Isolated cache & state (mapped to /var/cache/localbeat-dev and /var/lib/localbeat-dev on host).
+# To share prod's Opus cache and playlists/kept/soundfonts read-only instead:
+#   - Mount /var/cache/localbeat:rw and /var/lib/localbeat:ro in the Quadlet
+#   - Set `read_only_state = true` and `prune_cache = false` below.
 cache = "/var/cache/localbeat"
-playlists = "/var/lib/localbeat/playlists"
+state = "/var/lib/localbeat"
+# read_only_state = true
+# prune_cache = false
 
 # Keep dev background encoding light so it doesn't compete with prod.
 workers = 1
 rescan_minutes = 10
 
 # Share prod's per-person logins & user-device map (mounted read-only).
-# Reload with: sudo systemctl reload localbeat-server-dev
+# Reloads automatically within 5s, or immediately on: sudo systemctl reload localbeat-server-dev
 people = "/etc/localbeat/people"
 users = "/etc/localbeat/users"
 

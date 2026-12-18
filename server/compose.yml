@@ -1,34 +1,120 @@
-# Portable Compose file for running LocalBeatServer locally or on another host
-# (works with `podman compose`, `docker compose`, or Windows 11 WSL).
+# Flexible Compose stack for LocalBeatServer (Podman Compose, Docker Compose, or WSL).
 #
-# Quick start from server/:
-#   MUSIC_DIR=~/Music CONFIG_FILE=./localbeat-server.toml podman compose up --build
+# Profiles:
+#   Default (single prod instance on :4533):
+#     MUSIC_DIR=/srv/music LOCALBEAT_USER=dev LOCALBEAT_PASSWORD=change-me podman compose up --build
+#
+#   Prod + Dev sharing the same music + state (dev has read-only state on :4534):
+#     MUSIC_DIR=/srv/music LOCALBEAT_USER=dev LOCALBEAT_PASSWORD=change-me podman compose --profile dev up --build
+#
+#   Redundant HA pair behind Caddy (:4533 -> localbeat-a + localbeat-b sharing cache/state):
+#     MUSIC_DIR=/srv/music LOCALBEAT_USER=dev LOCALBEAT_PASSWORD=change-me podman compose --profile ha up --build
+
+x-common: &common
+  build:
+    context: .
+    dockerfile: Containerfile
+  image: localhost/localbeat-server:latest
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+    - label=disable
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/localbeat-server", "healthcheck"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 15s
 
 services:
+  # Default single production instance (set CONFIG_FILE or LOCALBEAT_USER/LOCALBEAT_PASSWORD).
+  localbeat:
+    <<: *common
+    ports:
+      - "${PORT:-4533}:4533"
+    environment:
+      RUST_LOG: "${RUST_LOG:-info,lofty=error}"
+      LOCALBEAT_MUSIC: /srv/music
+      LOCALBEAT_CACHE: /var/cache/localbeat
+      LOCALBEAT_STATE: /var/lib/localbeat
+      LOCALBEAT_USER: "${LOCALBEAT_USER:-}"
+      LOCALBEAT_PASSWORD: "${LOCALBEAT_PASSWORD:-}"
+    volumes:
+      - "${MUSIC_DIR:?set MUSIC_DIR to your music folder}:/srv/music:ro"
+      - localbeat-cache:/var/cache/localbeat
+      - localbeat-state:/var/lib/localbeat
+
+  # Dev instance sharing the music library (and optionally prod's state read-only).
   localbeat-dev:
-    build:
-      context: .
-      dockerfile: Containerfile
-    image: localhost/localbeat-server:dev
+    <<: *common
+    profiles: ["dev"]
     ports:
       - "${DEV_PORT:-4534}:4533"
     environment:
-      RUST_LOG: "${RUST_LOG:-debug,lofty=error}"
+      RUST_LOG: "${DEV_RUST_LOG:-debug,lofty=error}"
+      LOCALBEAT_MUSIC: /srv/music
+      LOCALBEAT_CACHE: /var/cache/localbeat
+      LOCALBEAT_STATE: /var/lib/localbeat
+      LOCALBEAT_WORKERS: "${DEV_WORKERS:-1}"
+      LOCALBEAT_READ_ONLY_STATE: "${DEV_READ_ONLY_STATE:-true}"
+      LOCALBEAT_PRUNE_CACHE: "${DEV_PRUNE_CACHE:-false}"
+      LOCALBEAT_USER: "${LOCALBEAT_USER:-}"
+      LOCALBEAT_PASSWORD: "${LOCALBEAT_PASSWORD:-}"
     volumes:
       - "${MUSIC_DIR:?set MUSIC_DIR to your music folder}:/srv/music:ro"
-      - "${CONFIG_FILE:-./localbeat-server.toml}:/etc/localbeat/server.toml:ro"
-      - localbeat-dev-cache:/var/cache/localbeat
-      - localbeat-dev-state:/var/lib/localbeat
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-      - label=disable
+      - localbeat-cache:/var/cache/localbeat
+      - localbeat-state:/var/lib/localbeat:ro
+
+  # HA redundant pair sharing music (:ro), Opus cache (:rw), and playlists/kept/soundfonts state (:rw).
+  localbeat-a:
+    <<: *common
+    profiles: ["ha"]
+    environment:
+      RUST_LOG: "${RUST_LOG:-info,lofty=error}"
+      LOCALBEAT_MUSIC: /srv/music
+      LOCALBEAT_CACHE: /var/cache/localbeat
+      LOCALBEAT_STATE: /var/lib/localbeat
+      LOCALBEAT_USER: "${LOCALBEAT_USER:-}"
+      LOCALBEAT_PASSWORD: "${LOCALBEAT_PASSWORD:-}"
+    volumes:
+      - "${MUSIC_DIR:?set MUSIC_DIR to your music folder}:/srv/music:ro"
+      - localbeat-cache:/var/cache/localbeat
+      - localbeat-state:/var/lib/localbeat
+
+  localbeat-b:
+    <<: *common
+    profiles: ["ha"]
+    environment:
+      RUST_LOG: "${RUST_LOG:-info,lofty=error}"
+      LOCALBEAT_MUSIC: /srv/music
+      LOCALBEAT_CACHE: /var/cache/localbeat
+      LOCALBEAT_STATE: /var/lib/localbeat
+      LOCALBEAT_USER: "${LOCALBEAT_USER:-}"
+      LOCALBEAT_PASSWORD: "${LOCALBEAT_PASSWORD:-}"
+    volumes:
+      - "${MUSIC_DIR:?set MUSIC_DIR to your music folder}:/srv/music:ro"
+      - localbeat-cache:/var/cache/localbeat
+      - localbeat-state:/var/lib/localbeat
+
+  caddy-ha:
+    image: docker.io/library/caddy:2-alpine
+    profiles: ["ha"]
+    depends_on:
+      localbeat-a:
+        condition: service_healthy
+      localbeat-b:
+        condition: service_healthy
+    ports:
+      - "${HA_PORT:-4533}:4533"
+    volumes:
+      - ./dist/ha/Caddyfile:/etc/caddy/Caddyfile:ro
     restart: unless-stopped
 
 volumes:
-  localbeat-dev-cache:
-  localbeat-dev-state:
+  localbeat-cache:
+  localbeat-state:

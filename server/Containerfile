@@ -1,14 +1,23 @@
 # Multi-stage Containerfile for LocalBeatServer (OCI-compatible: Podman, Docker, WSL Containers).
-# Build from the repo root:
-#   podman build -t localbeat-server server/
-#   docker build -f server/Containerfile -t localbeat-server server/
+# Build from server/:
+#   podman build -t localbeat-server .
+#   docker build -f Containerfile -t localbeat-server .
 
 FROM docker.io/library/rust:1-slim-trixie AS builder
 WORKDIR /build
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        cmake \
+        build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
 # Cache dependency compilation separately from application source changes.
-COPY Cargo.toml Cargo.lock ./
-RUN mkdir src \
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY .cargo ./.cargo
+COPY tools ./tools
+RUN chmod +x tools/cmake-libdir-lib \
+    && mkdir src \
     && printf 'pub fn _stub() {}\n' > src/lib.rs \
     && printf 'fn main() {}\n' > src/main.rs \
     && cargo build --release --locked \
@@ -24,27 +33,32 @@ RUN cargo build --release --locked \
 
 FROM docker.io/library/debian:trixie-slim
 
-# Runtime tools invoked by localbeat-server:
-#   - flac       -> metaflac (strips ReplayGain/R128 tags before Opus conversion)
-#   - opus-tools -> opusenc  (FLAC -> Opus 160 kbps background & on-demand conversion)
-#   - fastfetch  -> optional host/system info for getServerStatus
+# FLAC -> Opus encoding is built into localbeat-server (claxon + libopusenc).
+# Only fastfetch (optional system summary for getServerStatus) is installed here.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        flac \
-        opus-tools \
         fastfetch \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --user-group --no-create-home \
                --home-dir /nonexistent --shell /usr/sbin/nologin localbeat \
+    && install -d -m 755 /etc/localbeat \
     && install -d -m 750 -o localbeat -g localbeat \
-               /etc/localbeat \
                /var/cache/localbeat \
-               /var/lib/localbeat
+               /var/lib/localbeat \
+               /var/lib/localbeat/playlists \
+               /var/lib/localbeat/kept \
+               /var/lib/localbeat/soundfonts
 
 COPY --from=builder /build/target/release/localbeat-server /usr/local/bin/localbeat-server
 
+# /etc/localbeat is root's and open to all (755): the settings, logins and
+# users files are mounted into it with their own permissions, and the Quadlets
+# run as the host's localbeat UID, which isn't this image's localbeat user.
 ENV RUST_LOG=info,lofty=error
 EXPOSE 4533
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["/usr/local/bin/localbeat-server", "healthcheck"]
 
 USER localbeat
 
